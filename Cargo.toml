@@ -1,6 +1,46 @@
-[package]
-name = "replication-orchestrator"
+[workspace]
+resolver = "3"
+members = ["crates/common", "crates/replication", "crates/worker"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+# Upstream ETL at the pinned revision requires Rust 1.95+.
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
 
-[dependencies]
+[workspace.dependencies]
+ro-common = { path = "crates/common" }
+ro-replication = { path = "crates/replication" }
+
+# Supabase ETL pinned to an exact, tested revision (see docs/decisions.md).
+etl = { git = "https://github.com/supabase/etl", rev = "35c8881d8affd0d3263488e6863d45bd00ee641c", default-features = false, features = ["tls-rustls-ring"] }
+etl-config = { git = "https://github.com/supabase/etl", rev = "35c8881d8affd0d3263488e6863d45bd00ee641c", default-features = false }
+etl-destinations = { git = "https://github.com/supabase/etl", rev = "35c8881d8affd0d3263488e6863d45bd00ee641c", default-features = false, features = ["clickhouse", "tls-rustls-ring"] }
+
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "logging"] }
+serde = { version = "1.0.219", features = ["derive"] }
+thiserror = "2.0.12"
+tokio = { version = "1.47.0", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "io-std", "process"] }
+tokio-util = { version = "0.7.18", features = ["rt"] }
+toml = "0.9"
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt", "json"] }
+url = "2.5.9"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "warn"
+todo = "warn"
+uninlined_format_args = "warn"
+
+# Upstream ETL patches the sqlx PostgreSQL driver; Cargo only honours patches
+# at the workspace root, so downstream workspaces must repeat them verbatim.
+[patch.crates-io]
+sqlx-core = { git = "https://github.com/supabase/sqlx", rev = "ed1c63355ad7430f9bfba0f3ea5064d5f03ce2c9" }
+sqlx-postgres = { git = "https://github.com/supabase/sqlx", rev = "ed1c63355ad7430f9bfba0f3ea5064d5f03ce2c9" }

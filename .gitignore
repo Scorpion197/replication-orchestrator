@@ -1,1 +1,6 @@
 /target
+
+# Local credential files (only the *.example template is committed)
+*.env
+.env*
+!config/local.env.example

@@ -1,0 +1,32 @@
+[package]
+name = "ro-replication"
+description = "Replication execution boundary: the runtime trait, the Supabase ETL adapter and a controllable fake."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["etl"]
+# Real Supabase ETL + ClickHouse adapter.
+etl = ["dep:etl", "dep:etl-config", "dep:etl-destinations", "dep:rustls", "dep:sqlx", "dep:url"]
+# Controllable in-process fake runtime for lifecycle tests (M1-FR-12).
+fake = []
+
+[dependencies]
+ro-common = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+etl = { workspace = true, optional = true }
+etl-config = { workspace = true, optional = true }
+etl-destinations = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres"], optional = true }
+url = { workspace = true, optional = true }
+
+[lints]
+workspace = true

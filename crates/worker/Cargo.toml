@@ -1,0 +1,30 @@
+[package]
+name = "ro-worker"
+description = "Worker process: local pipeline manager, supervision and the demonstration binary."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ro-worker"
+path = "src/main.rs"
+
+[dependencies]
+ro-common = { workspace = true }
+ro-replication = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+ro-replication = { workspace = true, features = ["fake"] }
+# Integration tests (tests/etl_integration.rs) inspect the real databases.
+clickhouse = { version = "0.14.3", default-features = false }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
+
+[lints]
+workspace = true

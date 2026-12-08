@@ -1,0 +1,123 @@
+# Demonstration worker configuration for the local Docker Compose stack.
+# Contains no credentials: every password is an environment reference
+# (see config/local.env.example).
+
+[worker]
+# Finite admission limit: Starting + Running + Stopping executions.
+max_active_executions = 3
+
+[worker.shutdown]
+# Per-execution budget from stop request to forced cancellation. Must exceed
+# each pipeline's ETL drain budget (shutdown_drain_timeout_ms) plus
+# destination teardown.
+stop_grace_period_ms = 20000
+# After forced cancellation, how long to wait for the task to be confirmed gone.
+abort_timeout_ms = 5000
+
+[[pipeline]]
+id = "orders"
+etl_pipeline_id = "ro_orders"
+publication = "orders_pub"
+
+[pipeline.source]
+host = "localhost"
+port = 5440
+database = "source_db"
+user = "replicator"
+password = { env = "RO_SOURCE_PASSWORD" }
+
+[pipeline.state_store]
+host = "localhost"
+port = 5441
+database = "etl_state"
+user = "etl_state"
+password = { env = "RO_STATE_PASSWORD" }
+
+[pipeline.destination]
+type = "clickhouse"
+url = "http://localhost:8124"
+database = "demo_orders"
+user = "orchestrator"
+password = { env = "RO_CLICKHOUSE_PASSWORD" }
+engine = "replacing_merge_tree"
+
+[pipeline.options]
+batch_max_fill_ms = 1000
+max_table_sync_workers = 2
+shutdown_drain_timeout_ms = 10000
+# ETL pauses replication while host memory use is above 85%. macOS reports
+# reclaimable cache as used, which can stall local runs indefinitely, so the
+# demo disables it. Keep it enabled (the default) on Linux/production hosts.
+memory_backpressure = { enabled = false }
+
+[[pipeline]]
+id = "customers"
+etl_pipeline_id = "ro_customers"
+publication = "customers_pub"
+
+[pipeline.source]
+host = "localhost"
+port = 5440
+database = "source_db"
+user = "replicator"
+password = { env = "RO_SOURCE_PASSWORD" }
+
+[pipeline.state_store]
+host = "localhost"
+port = 5441
+database = "etl_state"
+user = "etl_state"
+password = { env = "RO_STATE_PASSWORD" }
+
+[pipeline.destination]
+type = "clickhouse"
+url = "http://localhost:8124"
+database = "demo_customers"
+user = "orchestrator"
+password = { env = "RO_CLICKHOUSE_PASSWORD" }
+engine = "replacing_merge_tree"
+
+[pipeline.options]
+batch_max_fill_ms = 1000
+max_table_sync_workers = 2
+shutdown_drain_timeout_ms = 10000
+# ETL pauses replication while host memory use is above 85%. macOS reports
+# reclaimable cache as used, which can stall local runs indefinitely, so the
+# demo disables it. Keep it enabled (the default) on Linux/production hosts.
+memory_backpressure = { enabled = false }
+
+[[pipeline]]
+id = "events"
+etl_pipeline_id = "ro_events"
+publication = "events_pub"
+
+[pipeline.source]
+host = "localhost"
+port = 5440
+database = "source_db"
+user = "replicator"
+password = { env = "RO_SOURCE_PASSWORD" }
+
+[pipeline.state_store]
+host = "localhost"
+port = 5441
+database = "etl_state"
+user = "etl_state"
+password = { env = "RO_STATE_PASSWORD" }
+
+[pipeline.destination]
+type = "clickhouse"
+url = "http://localhost:8124"
+database = "demo_events"
+user = "orchestrator"
+password = { env = "RO_CLICKHOUSE_PASSWORD" }
+engine = "replacing_merge_tree"
+
+[pipeline.options]
+batch_max_fill_ms = 1000
+max_table_sync_workers = 2
+shutdown_drain_timeout_ms = 10000
+# ETL pauses replication while host memory use is above 85%. macOS reports
+# reclaimable cache as used, which can stall local runs indefinitely, so the
+# demo disables it. Keep it enabled (the default) on Linux/production hosts.
+memory_backpressure = { enabled = false }

@@ -1,0 +1,83 @@
+# Local development / integration-test infrastructure for Milestone 1.
+#
+# Every credential in this file is a throwaway development value; never reuse
+# them outside a local machine. Image versions are pinned to ones exercised by
+# the pinned ETL revision's CI (PostgreSQL 14-19, ClickHouse 26.4).
+name: replication-orchestrator
+
+services:
+  # Source cluster: the databases being replicated.
+  source-postgres:
+    image: postgres:18.1
+    init: true
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres-dev-password
+      POSTGRES_DB: postgres
+    ports:
+      - "${RO_SOURCE_PG_PORT:-5440}:5432"
+    shm_size: 256mb
+    volumes:
+      - source_pg_data:/var/lib/postgresql
+      - ./infra/source-postgres:/docker-entrypoint-initdb.d:ro
+    # Local-test settings. wal_sender_timeout is lowered (upstream does the same
+    # in its own stack) so a killed worker's slot is released quickly; ETL's
+    # default retry window (8 x 10s) stays well above it.
+    command: >
+      postgres
+      -c wal_level=logical
+      -c max_replication_slots=64
+      -c max_wal_senders=64
+      -c wal_sender_timeout=10s
+      -c max_slot_wal_keep_size=2GB
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d source_db"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Separate instance for ETL durable state (checkpoints, table state, schemas,
+  # destination metadata). Kept apart from the source to make the persistence
+  # boundary explicit; it never appears in any publication.
+  state-postgres:
+    image: postgres:18.1
+    init: true
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres-dev-password
+      POSTGRES_DB: postgres
+    ports:
+      - "${RO_STATE_PG_PORT:-5441}:5432"
+    volumes:
+      - state_pg_data:/var/lib/postgresql
+      - ./infra/state-postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d etl_state"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.4
+    environment:
+      CLICKHOUSE_USER: orchestrator
+      CLICKHOUSE_PASSWORD: clickhouse-dev-password
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    ports:
+      - "${RO_CLICKHOUSE_HTTP_PORT:-8124}:8123"
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./infra/clickhouse:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user orchestrator --password clickhouse-dev-password --query 'SELECT 1'"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+volumes:
+  source_pg_data:
+  state_pg_data:
+  clickhouse_data:
