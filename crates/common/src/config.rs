@@ -1,6 +1,6 @@
 use std::{path::Path, time::Duration};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     id::{EtlPipelineId, PipelineId},
@@ -189,7 +189,7 @@ impl ClickHouseDestination {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClickHouseEngine {
     #[default]
@@ -197,24 +197,33 @@ pub enum ClickHouseEngine {
     MergeTree,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_table_sync_workers: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_copy_connections_per_table: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_max_fill_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shutdown_drain_timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub table_error_retry_delay_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub table_error_retry_max_attempts: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_backpressure: Option<MemoryBackpressure>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryBackpressure {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub activate_threshold: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_threshold: Option<f32>,
 }
 

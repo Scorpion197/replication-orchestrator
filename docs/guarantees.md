@@ -1,10 +1,76 @@
-# Guarantees and limitations (Milestone 1)
+# Guarantees and limitations (Milestones 1 and 2)
 
-This lists what the worker guarantees, how each guarantee is tested, and what
-is explicitly not guaranteed. A claim belongs here only if a test or a cited
-upstream contract backs it.
+This lists what the worker and the control plane guarantee, how each
+guarantee is tested, and what is explicitly not guaranteed. A claim belongs
+here only if a test or a cited upstream contract backs it.
 
-## Local lifecycle invariants
+Test ids: `UT-*` (M2) are in `crates/controller/tests/reconcile.rs`, `DB-01..06`
+in `crates/store/tests/pg.rs`, `DB-07..10` in
+`crates/controller/tests/api_pg.rs`, and `IT-*` (M2) in
+`crates/controller/tests/e2e.rs`. M1 ids refer to `crates/worker/tests`.
+
+## Control-plane invariants (M2)
+
+| Invariant | Mechanism | Evidence |
+| --- | --- | --- |
+| M2-INV-01 a successful mutation is backed by a committed record | the response is built from the statement's `RETURNING` row; errors and timeouts become 503 | DB-08 (store down: 503, nothing acted on, nothing changed after recovery), IT-08 |
+| M2-INV-02 one definition per id; incompatible identities cannot be admitted, even concurrently | primary key plus three unique constraints; definitions immutable (trigger) | DB-01, DB-02 (16 racing creates), DB-03 (racing slot/state/destination clashes), UT-01, DB-09 |
+| M2-INV-03 the generation never regresses or changes for an equivalent start/stop | conditional `UPDATE ... WHERE desired_state <> $2`; trigger forbids regression | DB-04 (40 racing writes), UT-07, DB-09 |
+| M2-INV-04 no overlapping attempts and capacity never exceeded | M1 admission remains the final guard; one reconciler task per control plane | UT-02/03, UT-06, UT-07 (`max_active_for == 1`), UT-09, UT-17, IT-02, IT-04 |
+| M2-INV-05 an old run or generation cannot overwrite newer failure state | failure writes conditional on the current generation; runs carry their generation | DB-05, UT-08 |
+| M2-INV-06 no restart while cleanup is unresolved; unknown is not stopped | `assess` blocks on `cleanup_unconfirmed` and on an unavailable observation | UT-13, UT-14 |
+| M2-INV-07 a recorded terminal block prevents automatic starts until new intent | `is_blocked()` checked before every start; retry bound to the blocked generation | UT-11, UT-12, DB-06, DB-10, IT-06, IT-09 |
+| M2-INV-08 lifecycle operations never touch checkpoints or slots | the controller only calls register/start/stop; no slot or `etl.*` SQL anywhere in it | IT-03, IT-10 (same slots, no new copy) |
+| M2-INV-09 healthy execution needs no controller or store | ETL and the supervisor never consult the catalog | UT-15, UT-17, IT-05, IT-08 |
+| M2-INV-10 shutdown preserves intent and reports cleanup honestly | shutdown never writes intent; M1 `ShutdownReport` | UT-18, IT-06 (`clean=true`, desired states unchanged) |
+| M2-INV-11 eventual convergence under stable intent and healthy dependencies | full rescan every interval plus wake-ups; FIFO admission | UT-07, UT-09, DB-07, IT-04, IT-07 |
+
+### Recovery behaviour
+
+| Event | What happens | Evidence |
+| --- | --- | --- |
+| API commit, then crash before the reconciler acts | the next process (or control-plane instance) finds the committed intent by scanning | DB-07, `committed_intent_is_found_without_notification`, IT-07 |
+| Management components restart, worker alive | live runs are observed and adopted; run ids unchanged; pending stops applied | UT-17, IT-05 |
+| Graceful process restart | Running intent resumes on the same ETL identity and state; Stopped stays stopped; Blocked stays blocked | DB-10, IT-06 |
+| Abrupt process termination | after the old process has exited, Running intent resumes from durable ETL state; replay allowed | IT-07, IT-10 |
+| Orchestration store outage | executions continue; mutations, `GET`s and `/readyz` return 503; the reconciler backs off and does nothing; it recovers when the store returns | UT-15, DB-08, IT-08 |
+| Terminal execution failure | the generation is blocked durably; no automatic retry; `POST /retry` with that generation starts a new one | UT-11, UT-12, UT-16, IT-09 |
+
+### Crash windows (documented, not hidden)
+
+1. **Terminal failure before the marker is durable.** While the process is
+   alive, the failed run stays in the runtime as `Failed` with its generation.
+   It blocks starts (`terminal_failure_not_recorded`), and the reconciler
+   retries the write every pass (UT-16). If the whole process dies before the
+   write commits, that outcome is lost, and the next process starts the
+   pipeline again because its durable intent is still Running. That is one
+   extra attempt per crash, not a loop.
+2. **A commit whose response is lost.** A timeout after the statement was sent
+   returns 503 "outcome may be unknown". The client must re-read before
+   retrying. Idempotent start/stop and generation-bound retry make a blind
+   retry safe anyway.
+3. **Stop intent and process death.** A stop committed just before a crash is
+   applied by the next process. Because that process starts with no executions,
+   nothing runs in between.
+4. **Single instance only.** Nothing prevents two `ro-controller` processes
+   (or an M1 `ro-worker`) from running the same ETL identities. PostgreSQL's
+   slot exclusivity makes the second apply worker fail to acquire the slot,
+   which is reported as an ETL error. It is not fencing of destination writes
+   or ETL state. Before starting a replacement, confirm the previous process
+   has exited (`pgrep -f "ro-controller run"`).
+
+### Not guaranteed (M2)
+
+- High availability, leader election, or several controllers.
+- Exactly-once execution or exactly-once failure recording.
+- Instant cancellation across the database/runtime boundary. A stop is applied
+  within one reconcile interval (default 2 s) or sooner after a wake-up.
+- Detection of aliases. Two profiles naming the same server through different
+  host names, or a DNS change, are not recognised as the same scope.
+- Freshness of anything other than live, in-process observations. No
+  observation cache is persisted.
+
+## Local lifecycle invariants (M1)
 
 | Invariant | Mechanism | Evidence |
 | --- | --- | --- |
@@ -81,6 +147,27 @@ inherits ETL's delivery model and adds nothing stronger.
   that a client library might log on its own at debug/trace level.
 
 ## Known limitations
+
+### Milestone 2
+
+1. **The API has no authentication or TLS.** It binds to `127.0.0.1` by
+   default and logs a warning for any other address.
+2. **Profiles are read at startup.** Changing a profile needs a restart. If a
+   profile disappears or now points at a different scope, its pipelines become
+   `blocked` / `definition_unavailable` instead of starting elsewhere.
+3. **Destination namespaces must already exist.** ETL does not create
+   ClickHouse databases. The Compose init creates `cp_orders`, `cp_customers`
+   and `cp_events` for the demo.
+4. **Retry after `cleanup_unconfirmed` needs a process restart.** That is the
+   M1 quarantine. The retry endpoint refuses it with 409.
+5. **List has no pagination.** That is fine for a local catalog of tens of
+   pipelines.
+6. **Readiness covers management only.** Never use it as a liveness or
+   restart probe.
+7. **Process-level tests use real signals.** IT-06, IT-07 and IT-10 spawn the
+   binary and send it SIGTERM or SIGKILL, so they need a Unix host.
+
+### Milestone 1
 
 1. **Quarantine needs a process restart.** After a panic or forced
    cancellation, the pipeline is `Failed` with `cleanup=UNCONFIRMED`, and

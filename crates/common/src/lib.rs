@@ -11,4 +11,4 @@ pub use config::{
 pub use id::{EtlPipelineId, IdError, PipelineId, RunId};
 pub use secret::{EnvSecrets, Secret, SecretError, SecretRef, SecretResolver, StaticSecrets};
 pub use status::{CleanupState, ErrorReport, FailureKind, LifecycleState, PipelineStatus, RunInfo};
-pub use validate::{ConfigError, ConfigIssue};
+pub use validate::{ConfigError, ConfigIssue, validate_clickhouse, validate_endpoint};

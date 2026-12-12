@@ -1,0 +1,75 @@
+# Control-plane (M2) configuration for the local Docker Compose stack.
+# Contains no credentials: every password is an environment reference
+# (see config/local.env.example). Pipelines are not listed here; they are
+# created through the API and stored in the orchestration database.
+
+[controller]
+# Loopback only: the API has no authentication.
+listen = "127.0.0.1:8080"
+# Full catalog rescan interval. API commits and runtime changes also wake the
+# reconciler, so this mainly bounds recovery after missed wake-ups.
+reconcile_interval_ms = 2000
+# Pipelines reconciled concurrently within one pass.
+action_concurrency = 4
+# Backoff while the orchestration store is unreachable.
+backoff_initial_ms = 500
+backoff_max_ms = 15000
+# How long startup waits for the store before giving up.
+startup_timeout_ms = 60000
+
+[store]
+host = "localhost"
+port = 5442
+database = "orchestration"
+user = "orchestrator"
+password = { env = "RO_ORCH_PASSWORD" }
+connect_timeout_ms = 2000
+statement_timeout_ms = 3000
+max_connections = 8
+
+[worker]
+# Two slots so the third pipeline demonstrates waiting for capacity.
+max_active_executions = 2
+
+[worker.shutdown]
+stop_grace_period_ms = 20000
+abort_timeout_ms = 5000
+
+# Defaults for pipelines created without `options`.
+[pipeline_defaults]
+batch_max_fill_ms = 1000
+max_table_sync_workers = 2
+shutdown_drain_timeout_ms = 10000
+# macOS reports reclaimable cache as used memory, which can stall ETL's memory
+# backpressure indefinitely; keep it enabled (the default) on Linux hosts.
+memory_backpressure = { enabled = false }
+
+[profiles.source.source-local]
+host = "localhost"
+port = 5440
+database = "source_db"
+user = "replicator"
+password = { env = "RO_SOURCE_PASSWORD" }
+
+[profiles.state.etl-state-local]
+host = "localhost"
+port = 5441
+database = "etl_state"
+user = "etl_state"
+password = { env = "RO_STATE_PASSWORD" }
+
+# Same database as etl-state-local, with its own password reference; the
+# manual failure test points it at a wrong password (scripts/controller.sh --break-alt-state).
+[profiles.state.etl-state-alt]
+host = "localhost"
+port = 5441
+database = "etl_state"
+user = "etl_state"
+password = { env = "RO_STATE_ALT_PASSWORD" }
+
+[profiles.destination.clickhouse-local]
+type = "clickhouse"
+url = "http://localhost:8124"
+user = "orchestrator"
+password = { env = "RO_CLICKHOUSE_PASSWORD" }
+engine = "replacing_merge_tree"

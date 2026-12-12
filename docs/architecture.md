@@ -1,9 +1,172 @@
-# Architecture (Milestone 1)
+# Architecture (Milestones 1 and 2)
 
 This document describes what is implemented now. It will change as later
-milestones land.
+milestones land. The first part covers the M2 control plane; the rest
+describes the M1 worker runtime it drives, which is unchanged apart from the
+small additions listed under "Runtime boundary".
 
-## Components
+## Control plane (Milestone 2)
+
+One process, `ro-controller`, contains two independently managed parts: the
+**management components** (HTTP API and reconciler) and the **worker runtime**
+(the M1 `PipelineManager`). The runtime is created first and outlives the
+management components; they hold a handle to it but do not own its tasks.
+
+```mermaid
+flowchart TD
+    O[operator / curl] --> A[Axum API<br/>/v1/pipelines, /healthz, /readyz]
+    A -->|commit intent| S[(orchestration PostgreSQL<br/>pipelines table)]
+    A -.->|wake-up hint| R
+    R[reconciler<br/>periodic full rescan] -->|read intent| S
+    R -->|record terminal failure<br/>conditional on generation| S
+    R <-->|register / start / stop / observe| W[M1 PipelineManager]
+    W --> E1[ETL pipeline A] & E2[ETL pipeline B]
+    E1 & E2 --> P[(source PostgreSQL)]
+    E1 & E2 --> T[(ETL state PostgreSQL)]
+    E1 & E2 --> D[(ClickHouse)]
+```
+
+| Crate | Responsibility |
+| --- | --- |
+| `ro-store` | Versioned migrations (`crates/store/migrations`, applied with `sqlx::migrate!`), the `Catalog` trait, `PgStore` (SQLx), and `MemStore` (feature `mem`, fault injection for tests). |
+| `ro-controller` | Config and connection profiles, the pure `assess` decision function, the application service, the reconciler, the Axum API, the `ControlPlane` component harness and the `ro-controller` binary. |
+
+ETL does not know the controller exists. Nothing in `ro-replication` or the
+supervisor reads the catalog, so a running execution needs neither the
+controller nor the orchestration store.
+
+### Persistent model
+
+One row per pipeline in `pipelines` (migration `0001_pipeline_catalog.sql`):
+
+| Columns | Meaning |
+| --- | --- |
+| `id`, `etl_pipeline_id`, `publication`, `*_profile`, `*_scope`, `destination_namespace`, `options` | Immutable definition. A trigger rejects any change. |
+| `desired_state`, `generation` | Operator intent and its revision. Creation is generation 1, desired `stopped`. |
+| `failure_*` | The last durably recorded terminal failure, tagged with the generation it blocks. |
+| `created_at`, `updated_at` | Audit: creation and last intent change. |
+
+Unique constraints: `(source_scope, etl_pipeline_id)` (slot namespace on a
+source cluster), `(state_scope, etl_pipeline_id)` (ETL state namespace) and
+`(destination_scope, destination_namespace)` (ClickHouse database). Scopes are
+the canonical `host:port[/db]` of the profile when the pipeline was created.
+Nothing replication-specific (LSNs, slots, table states) is stored.
+
+Generation rules: a start or stop that changes the desired state increments
+it; one that does not is a no-op (HTTP 200, generation unchanged); `retry`
+increments it. It never decreases (also enforced by the trigger).
+A pipeline is **blocked** when `desired_state = running` and
+`failure_generation = generation`.
+
+### Linearization points
+
+Every mutation is one SQL statement, so the database serializes concurrent
+requests and the last committed intent wins:
+
+- create: `INSERT`. On a unique violation the row is re-read: an identical
+  definition returns 200 with the existing resource; anything else is 409.
+- start/stop: `UPDATE ... SET desired_state = $2, generation = generation + 1
+  WHERE id = $1 AND desired_state <> $2`.
+- retry: `UPDATE ... SET generation = generation + 1 WHERE id = $1 AND
+  generation = $expected AND desired_state = 'running' AND failure_generation
+  = $expected`. Only one request per failed generation can match.
+- record failure: `UPDATE ... WHERE id = $1 AND generation = $g AND
+  desired_state = 'running' AND failure_generation IS DISTINCT FROM $g`. An
+  outcome from an older generation cannot block a newer one.
+
+The API responds only after the statement returns. A timeout or connection
+error becomes 503 `store_unavailable` and no runtime action is taken.
+
+### Reconciler
+
+```text
+loop:
+  records = store.list()            -- failure: back off (500 ms .. 15 s), take no action
+  phase 1 (≤ action_concurrency pipelines at a time):
+      assess(record, runtime.observe(id), worker capacity)
+      Stop            -> re-read the record, re-assess, runtime.stop(id)
+      Adopt(run)      -> runtime.adopt(id, run, generation)
+      RecordFailure   -> store.record_failure(...)   (failure: keep blocking, retry next pass)
+  phase 2: pipelines wanting a start, oldest intent first:
+      re-read the record, re-assess, register the spec, runtime.start(id, generation)
+  wait for: the interval (2 s), an API commit, or any runtime state change
+```
+
+- **No lost commands.** Every pass re-reads the full catalog. The API's wake-up
+  is only a hint, so a crash between commit and notification delays the action
+  until the next pass.
+- **Per-pipeline serialization** comes from the single reconciler task: each
+  pass touches a pipeline at most once and passes do not overlap. No lock is
+  held across store or runtime I/O.
+- **Admission** stays with M1. `PipelineManager::start` is the final atomic
+  guard against duplicates, capacity overflow and unconfirmed cleanup.
+- **Fairness.** Stops run in phase 1 and never wait for capacity. Starts are
+  ordered by `updated_at`, so the longest-waiting intent is admitted first.
+
+### The decision function
+
+`assess(record, observation, worker)` is pure. The API uses it to report
+status, the reconciler to choose an action:
+
+| Desired | Observed | Condition / reason | Action |
+| --- | --- | --- | --- |
+| any | observation unavailable | `unknown` / `runtime_observation_unavailable` | none |
+| stopped | starting, running | `pending` / `stop_pending` | stop |
+| stopped | stopping | `pending` / `stopping` | none |
+| stopped | none, pending, stopped | `converged` / `stopped` | none |
+| stopped | failed, cleanup confirmed | `converged` / `stopped_after_failure` | none |
+| stopped | failed, cleanup unconfirmed | `blocked` / `cleanup_unconfirmed` | none |
+| running | starting / running | `pending` / `starting`, `converged` / `running` | adopt the run if it carries an older generation |
+| running | stopping | `pending` / `previous_run_stopping` | none |
+| running | failed, run of the current generation | `blocked` / `terminal_failure[_not_recorded]` | record failure if not durable |
+| running | stored failure for current generation | `blocked` / `terminal_failure` | none |
+| running | failed earlier run, cleanup unconfirmed | `blocked` / `cleanup_unconfirmed` | none |
+| running | profile missing or moved | `blocked` / `definition_unavailable` | none |
+| running | worker full | `waiting_for_capacity` / `worker_capacity_exhausted` | none |
+| running | none, pending, stopped, superseded failure | `pending` / `start_pending` | start |
+
+### Runs and generations
+
+Each start passes the intent generation to the runtime, which stores it in
+`RunInfo.generation`. The run's outcome is therefore tied to the intent that
+caused it, even after the management components restart. A run that is still
+alive when newer Running intent appears (for example stop and start committed
+between two passes) is **adopted**: it is relabelled with the new generation
+and not restarted. Run identities shown by the API are `<incarnation>-<n>`.
+The incarnation is derived from the process start time and PID, so ids do not collide across restarts.
+
+### Runtime boundary
+
+The `Runtime` trait (`register`, `observe`, `capacity`, `start`, `stop`,
+`adopt`, `changes`, `run_label`) is implemented by `LocalRuntime` over
+`PipelineManager`. M2 added to the manager: `register(spec)` (dynamic,
+validated against the existing pipelines), `start_for_generation`,
+`assign_generation`, and `RunInfo.generation`. The calls are synchronous and
+non-blocking because the manager never holds its lock across I/O. A remote
+worker in M3 would implement the same operations over the network, with
+`observe` able to return `Unavailable`.
+
+### Component lifecycle
+
+`ControlPlane::start(controller, settings, {listen, reconcile})` spawns the
+HTTP server and the reconciler. `ControlPlane::stop()` stops accepting
+mutations, cancels both and waits for them. It does not touch the runtime. A
+new `ControlPlane` over the same runtime and store adopts the live runs. This
+is the seam the tests use for "management restart while the worker survives".
+
+Process shutdown (SIGTERM/SIGINT): stop the management components, then
+`PipelineManager::shutdown()` with the M1 grace and abort budgets, then print
+the report. Desired states are not modified, and a second signal exits 130.
+
+### Readiness
+
+`/healthz` is liveness and always returns 200 while the process serves HTTP.
+`/readyz` returns 200 only when the store answers `SELECT 1`, the reconciler
+is running and the components accept requests. Otherwise it returns 503, with
+details. Readiness is about management only. Do not wire it to anything that
+restarts the process, because that would kill healthy replication.
+
+## Components (worker runtime, Milestone 1)
 
 ```mermaid
 flowchart TD
@@ -176,12 +339,17 @@ stop.
 
 ## Persistence boundaries
 
+The orchestration store (M2) holds only the catalog and intent. It is a
+separate PostgreSQL service in the Compose stack (`orchestration-db`), so its
+outage does not affect the source or ETL state.
+
 | Store | Owner | Contents |
 | --- | --- | --- |
 | source PostgreSQL | operator | data, publications, ETL apply/table-sync slots, ETL `etl` helper schema (installed by `prepare-source`) |
 | ETL state PostgreSQL (separate instance) | ETL | `etl.replication_state`, `etl.replication_progress`, schemas, destination metadata, keyed by ETL identity |
 | ClickHouse | ETL | one database per pipeline; `<schema>_<table>` plus `__current` views |
-| orchestrator | none yet (M2) | worker state is in memory and starts as `Pending` after a restart |
+| orchestration PostgreSQL (M2, separate instance) | controller | pipeline catalog, desired state, generation, terminal failure markers |
+| worker process memory | worker | lifecycle state of executions; empty after a process restart |
 
 The orchestrator never writes ETL-owned state, never drops slots, and never
 resets checkpoints.

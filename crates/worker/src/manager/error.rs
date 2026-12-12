@@ -1,4 +1,4 @@
-use ro_common::{CleanupState, ErrorReport, LifecycleState, PipelineId, RunId};
+use ro_common::{CleanupState, ConfigError, ErrorReport, LifecycleState, PipelineId, RunId};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ManagerError {
@@ -15,6 +15,8 @@ pub enum ManagerError {
          process before starting it again"
     )]
     CleanupUnconfirmed { id: PipelineId },
+    #[error("pipeline definition rejected: {0}")]
+    Rejected(ConfigError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

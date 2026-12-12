@@ -1,0 +1,832 @@
+#![allow(dead_code)]
+
+use std::{
+    collections::HashMap,
+    future::Future,
+    net::SocketAddr,
+    path::PathBuf,
+    process::{ExitStatus, Stdio},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use ro_common::{PostgresEndpoint, Secret, SecretError, SecretRef, SecretResolver};
+use ro_controller::{AppConfig, ControlPlane, Controller, LocalRuntime, PlaneOptions, Profiles};
+use ro_replication::etl_runtime::{EtlRuntime, prepare_source};
+use ro_store::{PgStore, StoreSettings};
+use ro_worker::{PipelineManager, ShutdownReport};
+use serde_json::{Value, json};
+use sqlx::{
+    AssertSqlSafe, Connection, Executor, PgConnection, PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+use tokio::{net::TcpListener, sync::OnceCell};
+use tokio_util::sync::CancellationToken;
+
+pub const WRONG_PASSWORD: &str = "it-wrong-password-41c9e2";
+pub const FLAKY_ENV: &str = "RO_IT_FLAKY_STATE_PASSWORD";
+
+fn var(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.to_owned())
+}
+
+pub struct Env {
+    pub source_host: String,
+    pub source_port: u16,
+    pub state_host: String,
+    pub state_port: u16,
+    pub orch_host: String,
+    pub orch_port: u16,
+    pub clickhouse_url: String,
+    pub source_password: String,
+    pub state_password: String,
+    pub clickhouse_password: String,
+    pub admin_password: String,
+}
+
+pub fn env() -> Env {
+    Env {
+        source_host: var("RO_IT_SOURCE_HOST", "localhost"),
+        source_port: var("RO_IT_SOURCE_PORT", "5440").parse().unwrap(),
+        state_host: var("RO_IT_STATE_HOST", "localhost"),
+        state_port: var("RO_IT_STATE_PORT", "5441").parse().unwrap(),
+        orch_host: var("RO_IT_ORCH_HOST", "localhost"),
+        orch_port: var("RO_ORCH_PG_PORT", "5442").parse().unwrap(),
+        clickhouse_url: var("RO_IT_CLICKHOUSE_URL", "http://localhost:8124"),
+        source_password: var("RO_SOURCE_PASSWORD", "replicator-dev-password"),
+        state_password: var("RO_STATE_PASSWORD", "etl-state-dev-password"),
+        clickhouse_password: var("RO_CLICKHOUSE_PASSWORD", "clickhouse-dev-password"),
+        admin_password: var("RO_SOURCE_ADMIN_PASSWORD", "postgres-dev-password"),
+    }
+}
+
+pub fn secret_values() -> Vec<String> {
+    let e = env();
+    vec![
+        e.source_password,
+        e.state_password,
+        e.clickhouse_password,
+        e.admin_password,
+        WRONG_PASSWORD.to_owned(),
+    ]
+}
+
+/// Secret values for child processes and the in-process resolver.
+pub fn secret_env(flaky_ok: bool) -> Vec<(String, String)> {
+    let e = env();
+    vec![
+        ("RO_SOURCE_PASSWORD".into(), e.source_password),
+        ("RO_STATE_PASSWORD".into(), e.state_password.clone()),
+        ("RO_CLICKHOUSE_PASSWORD".into(), e.clickhouse_password),
+        ("RO_IT_ORCH_PASSWORD".into(), e.admin_password),
+        (FLAKY_ENV.into(), if flaky_ok { e.state_password } else { WRONG_PASSWORD.into() }),
+    ]
+}
+
+/// Resolver whose values can be changed while executions run.
+#[derive(Clone, Default)]
+pub struct SwitchableSecrets(Arc<Mutex<HashMap<String, String>>>);
+
+impl std::fmt::Debug for SwitchableSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SwitchableSecrets")
+    }
+}
+
+impl SwitchableSecrets {
+    pub fn new(flaky_ok: bool) -> Self {
+        Self(Arc::new(Mutex::new(secret_env(flaky_ok).into_iter().collect())))
+    }
+
+    pub fn set(&self, name: &str, value: &str) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(name.into(), value.into());
+    }
+}
+
+impl SecretResolver for SwitchableSecrets {
+    fn resolve(&self, reference: &SecretRef) -> Result<Secret, SecretError> {
+        match reference {
+            SecretRef::Env { env } => self
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(env)
+                .map(Secret::new)
+                .ok_or_else(|| SecretError::Missing { reference: reference.describe() }),
+            SecretRef::Inline(_) => Err(SecretError::InlineRejected),
+        }
+    }
+}
+
+pub async fn wait_until<F, Fut>(deadline: Duration, mut condition: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let start = Instant::now();
+    loop {
+        if condition().await {
+            return true;
+        }
+        if start.elapsed() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn unique_suffix() -> String {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+    let mixed = nanos ^ (u64::from(std::process::id()) << 24);
+    format!("{:06x}{}", mixed & 0xff_ffff, COUNTER.fetch_add(1, Ordering::Relaxed) % 10)
+}
+
+async fn admin_pool(host: &str, port: u16, database: &str) -> PgPool {
+    let options = PgConnectOptions::new()
+        .host(host)
+        .port(port)
+        .username("postgres")
+        .password(&env().admin_password)
+        .database(database);
+    PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_with(options)
+        .await
+        .expect("cannot connect to PostgreSQL; is `docker compose up -d --wait` running?")
+}
+
+/// A throwaway orchestration database on the `orchestration-db` service.
+pub struct OrchDb {
+    pub name: String,
+}
+
+impl OrchDb {
+    pub async fn new(suffix: &str) -> Self {
+        let e = env();
+        let name = format!("ro_it_{suffix}");
+        let url = format!(
+            "postgres://postgres:{}@{}:{}/postgres",
+            e.admin_password, e.orch_host, e.orch_port
+        );
+        let mut admin = PgConnection::connect(&url).await.expect("orchestration-db unreachable");
+        admin.execute(AssertSqlSafe(format!("CREATE DATABASE {name}"))).await.unwrap();
+        Self { name }
+    }
+
+    pub fn settings(&self, port: u16) -> StoreSettings {
+        StoreSettings {
+            host: env().orch_host,
+            port,
+            database: self.name.clone(),
+            user: "postgres".into(),
+            password: Some(SecretRef::env("RO_IT_ORCH_PASSWORD")),
+            connect_timeout_ms: 1_000,
+            statement_timeout_ms: 2_000,
+            max_connections: 8,
+        }
+    }
+
+    pub async fn store(&self, port: u16) -> PgStore {
+        let store =
+            PgStore::connect_lazy(&self.settings(port), Some(&Secret::new(env().admin_password)));
+        store.migrate().await.unwrap();
+        store
+    }
+
+    pub async fn drop_db(self) {
+        let e = env();
+        let url = format!(
+            "postgres://postgres:{}@{}:{}/postgres",
+            e.admin_password, e.orch_host, e.orch_port
+        );
+        if let Ok(mut admin) = PgConnection::connect(&url).await {
+            let _ = admin
+                .execute(AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                    self.name
+                )))
+                .await;
+        }
+    }
+}
+
+pub fn config_toml(
+    orch_db: &str,
+    listen: SocketAddr,
+    store_port: u16,
+    max_active: usize,
+) -> String {
+    let e = env();
+    format!(
+        r#"
+[controller]
+listen = "{listen}"
+reconcile_interval_ms = 500
+action_concurrency = 4
+backoff_initial_ms = 100
+backoff_max_ms = 1000
+startup_timeout_ms = 20000
+component_stop_timeout_ms = 5000
+
+[store]
+host = "{oh}"
+port = {store_port}
+database = "{odb}"
+user = "postgres"
+password = {{ env = "RO_IT_ORCH_PASSWORD" }}
+connect_timeout_ms = 1000
+statement_timeout_ms = 2000
+
+[worker]
+max_active_executions = {max_active}
+[worker.shutdown]
+stop_grace_period_ms = 20000
+abort_timeout_ms = 5000
+
+[pipeline_defaults]
+batch_max_fill_ms = 300
+max_table_sync_workers = 2
+shutdown_drain_timeout_ms = 5000
+table_error_retry_delay_ms = 2000
+memory_backpressure = {{ enabled = false }}
+
+[profiles.source.source-it]
+host = "{sh}"
+port = {sp}
+database = "source_db"
+user = "replicator"
+password = {{ env = "RO_SOURCE_PASSWORD" }}
+
+[profiles.state.etl-state-it]
+host = "{th}"
+port = {tp}
+database = "etl_state"
+user = "etl_state"
+password = {{ env = "RO_STATE_PASSWORD" }}
+
+# Same state store; its password can be made wrong to force a terminal failure.
+[profiles.state.etl-state-flaky]
+host = "{th}"
+port = {tp}
+database = "etl_state"
+user = "etl_state"
+password = {{ env = "{FLAKY_ENV}" }}
+
+[profiles.destination.clickhouse-it]
+type = "clickhouse"
+url = "{ch}"
+user = "orchestrator"
+password = {{ env = "RO_CLICKHOUSE_PASSWORD" }}
+"#,
+        oh = e.orch_host,
+        odb = orch_db,
+        sh = e.source_host,
+        sp = e.source_port,
+        th = e.state_host,
+        tp = e.state_port,
+        ch = e.clickhouse_url,
+    )
+}
+
+pub fn config(orch_db: &str, store_port: u16, max_active: usize) -> AppConfig {
+    let listen = SocketAddr::from(([127, 0, 0, 1], 0));
+    AppConfig::from_toml_str(&config_toml(orch_db, listen, store_port, max_active)).unwrap()
+}
+
+#[derive(Debug, Clone)]
+pub struct Pipe {
+    pub id: String,
+    pub etl_id: String,
+    pub table: String,
+    pub publication: String,
+    pub ch_db: String,
+}
+
+impl Pipe {
+    pub fn body(&self, state_profile: &str) -> Value {
+        json!({
+            "id": self.id,
+            "etl_identity": self.etl_id,
+            "source_profile": "source-it",
+            "publication": self.publication,
+            "destination_profile": "clickhouse-it",
+            "destination_namespace": self.ch_db,
+            "state_profile": state_profile,
+        })
+    }
+}
+
+/// Source tables, publications and destination databases for `count` pipelines.
+pub struct Fixture {
+    pub suffix: String,
+    pub pipes: Vec<Pipe>,
+    pub orch: OrchDb,
+    source: PgPool,
+    state: PgPool,
+    ch: clickhouse::Client,
+}
+
+async fn prepare_once() {
+    static PREPARED: OnceCell<()> = OnceCell::const_new();
+    PREPARED
+        .get_or_init(|| async {
+            let e = env();
+            let admin = PostgresEndpoint {
+                host: e.source_host,
+                port: e.source_port,
+                database: "source_db".to_owned(),
+                user: "postgres".to_owned(),
+                password: None,
+            };
+            prepare_source(&admin, Some(&Secret::new(e.admin_password)), "replicator")
+                .await
+                .expect("prepare-source failed");
+        })
+        .await;
+}
+
+impl Fixture {
+    pub async fn new(count: usize, seed_rows: i64) -> Self {
+        prepare_once().await;
+        let e = env();
+        let suffix = unique_suffix();
+        let source = admin_pool(&e.source_host, e.source_port, "source_db").await;
+        let state = admin_pool(&e.state_host, e.state_port, "etl_state").await;
+        let ch = clickhouse::Client::default()
+            .with_url(&e.clickhouse_url)
+            .with_user("orchestrator")
+            .with_password(&e.clickhouse_password);
+        let mut pipes = Vec::new();
+        for i in 0..count {
+            let pipe = Pipe {
+                id: format!("cp-{suffix}-{i}"),
+                etl_id: format!("cp{suffix}p{i}"),
+                table: format!("cp{suffix}t{i}"),
+                publication: format!("cp{suffix}pub{i}"),
+                ch_db: format!("cp{suffix}d{i}"),
+            };
+            let t = &pipe.table;
+            let sql = format!(
+                "CREATE TABLE {t} (id bigint PRIMARY KEY, val text NOT NULL, n bigint NOT NULL);
+                 ALTER TABLE {t} REPLICA IDENTITY FULL;
+                 GRANT SELECT ON {t} TO replicator;
+                 INSERT INTO {t} SELECT g, 'p{i}-seed-' || g, g FROM generate_series(1, {seed_rows}) g;
+                 CREATE PUBLICATION {} FOR TABLE {t};",
+                pipe.publication
+            );
+            sqlx::raw_sql(AssertSqlSafe(sql)).execute(&source).await.unwrap();
+            ch.query(&format!("CREATE DATABASE {}", pipe.ch_db)).execute().await.unwrap();
+            pipes.push(pipe);
+        }
+        let orch = OrchDb::new(&suffix).await;
+        Self { suffix, pipes, orch, source, state, ch }
+    }
+
+    pub fn config_toml(&self, listen: SocketAddr, store_port: u16, max_active: usize) -> String {
+        config_toml(&self.orch.name, listen, store_port, max_active)
+    }
+
+    pub fn config(&self, store_port: u16, max_active: usize) -> AppConfig {
+        config(&self.orch.name, store_port, max_active)
+    }
+
+    pub fn write_config(&self, listen: SocketAddr, max_active: usize) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("ro-cp-it-{}.toml", self.suffix));
+        std::fs::write(&path, self.config_toml(listen, env().orch_port, max_active)).unwrap();
+        path
+    }
+
+    pub async fn exec(&self, sql: &str) {
+        sqlx::raw_sql(AssertSqlSafe(sql.to_owned())).execute(&self.source).await.unwrap();
+    }
+
+    pub async fn source_rows(&self, i: usize) -> Vec<String> {
+        let sql = format!(
+            "SELECT id::text || E'\\t' || val || E'\\t' || n::text FROM {} ORDER BY id",
+            self.pipes[i].table
+        );
+        sqlx::query_scalar::<_, String>(AssertSqlSafe(sql)).fetch_all(&self.source).await.unwrap()
+    }
+
+    pub async fn dest_rows(&self, i: usize) -> Result<Vec<String>, clickhouse::error::Error> {
+        let pipe = &self.pipes[i];
+        let sql = format!(
+            "SELECT id, val, n FROM {}.public_{}__current ORDER BY id",
+            pipe.ch_db, pipe.table
+        );
+        let bytes = self.ch.query(&sql).fetch_bytes("TabSeparated")?.collect().await?;
+        Ok(String::from_utf8_lossy(&bytes).lines().map(str::to_owned).collect())
+    }
+
+    pub async fn converged(&self, i: usize) -> bool {
+        matches!(self.dest_rows(i).await, Ok(rows) if rows == self.source_rows(i).await)
+    }
+
+    pub async fn wait_converged(&self, i: usize, deadline: Duration) {
+        let ok = wait_until(deadline, || self.converged(i)).await;
+        if !ok {
+            let src = self.source_rows(i).await.len();
+            let dst = self.dest_rows(i).await.map(|r| r.len());
+            panic!(
+                "{} did not converge in {deadline:?}: source {src} rows, destination {dst:?}",
+                self.pipes[i].id
+            );
+        }
+    }
+
+    pub async fn insert(&self, i: usize, from: i64, to: i64, tag: &str) {
+        self.exec(&format!(
+            "INSERT INTO {} SELECT g, '{tag}-' || g, g FROM generate_series({from}, {to}) g",
+            self.pipes[i].table
+        ))
+        .await;
+    }
+
+    pub async fn copy_history(&self, i: usize) -> i64 {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM etl.replication_state \
+             WHERE pipeline_id_v2 = $1 AND state IN ('init', 'data_sync')",
+        )
+        .bind(&self.pipes[i].etl_id)
+        .fetch_one(&self.state)
+        .await
+        .unwrap()
+    }
+
+    pub async fn wait_initial_sync_done(&self, i: usize, deadline: Duration) {
+        let etl_id = &self.pipes[i].etl_id;
+        let done = wait_until(deadline, || async {
+            let state: Option<String> = sqlx::query_scalar(
+                "SELECT state::text FROM etl.replication_state WHERE pipeline_id_v2 = $1 AND is_current",
+            )
+            .bind(etl_id)
+            .fetch_optional(&self.state)
+            .await
+            .unwrap();
+            matches!(state.as_deref(), Some("sync_done" | "ready"))
+        })
+        .await;
+        assert!(done, "initial sync of {} did not complete", self.pipes[i].id);
+    }
+
+    pub async fn flush_lsn(&self, i: usize) -> Option<i64> {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (flush_lsn - '0/0'::pg_lsn)::bigint FROM etl.replication_progress \
+             WHERE pipeline_id_v2 = $1 AND worker_type = 'apply'",
+        )
+        .bind(&self.pipes[i].etl_id)
+        .fetch_optional(&self.state)
+        .await
+        .unwrap()
+    }
+
+    pub async fn slots(&self, i: usize) -> Vec<String> {
+        let pattern = format!("supabase_etl_%{}%", self.pipes[i].etl_id);
+        sqlx::query_scalar(
+            "SELECT slot_name::text FROM pg_replication_slots WHERE slot_name LIKE $1 ORDER BY 1",
+        )
+        .bind(pattern)
+        .fetch_all(&self.source)
+        .await
+        .unwrap()
+    }
+
+    pub async fn cleanup(self) {
+        for pipe in &self.pipes {
+            let pattern = format!("supabase_etl_%{}%", pipe.etl_id);
+            let source = &self.source;
+            wait_until(Duration::from_secs(30), || async {
+                let active: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE $1 AND active",
+                )
+                .bind(&pattern)
+                .fetch_one(source)
+                .await
+                .unwrap();
+                active == 0
+            })
+            .await;
+            let _ = sqlx::query(
+                "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots \
+                 WHERE slot_name LIKE $1 AND NOT active",
+            )
+            .bind(&pattern)
+            .execute(&self.source)
+            .await;
+            let sql = format!(
+                "DROP PUBLICATION IF EXISTS {}; DROP TABLE IF EXISTS {};",
+                pipe.publication, pipe.table
+            );
+            let _ = sqlx::raw_sql(AssertSqlSafe(sql)).execute(&self.source).await;
+            let _ =
+                self.ch.query(&format!("DROP DATABASE IF EXISTS {}", pipe.ch_db)).execute().await;
+            for table in [
+                "replication_state",
+                "replication_progress",
+                "destination_tables_metadata",
+                "table_schemas",
+            ] {
+                let sql = format!("DELETE FROM etl.{table} WHERE pipeline_id_v2 = $1");
+                let _ =
+                    sqlx::query(AssertSqlSafe(sql)).bind(&pipe.etl_id).execute(&self.state).await;
+            }
+        }
+        self.orch.drop_db().await;
+    }
+}
+
+pub type Ctl = Controller<PgStore, LocalRuntime<EtlRuntime>>;
+
+/// The whole application in-process: worker runtime plus management components.
+pub struct App {
+    pub manager: PipelineManager<EtlRuntime>,
+    pub runtime: LocalRuntime<EtlRuntime>,
+    pub store: PgStore,
+    pub config: AppConfig,
+    pub secrets: SwitchableSecrets,
+    plane: Option<ControlPlane<PgStore, LocalRuntime<EtlRuntime>>>,
+    pub client: Client,
+}
+
+impl App {
+    pub async fn start(config: AppConfig, store: PgStore, secrets: SwitchableSecrets) -> Self {
+        let manager = PipelineManager::new(
+            EtlRuntime::new(Arc::new(secrets.clone())),
+            config.worker.clone(),
+            Vec::new(),
+        )
+        .unwrap();
+        let runtime = LocalRuntime::new(manager.clone(), ro_controller::new_incarnation());
+        let mut app = Self {
+            manager,
+            runtime,
+            store,
+            config,
+            secrets,
+            plane: None,
+            client: Client::new("http://unused".into()),
+        };
+        app.start_components().await;
+        app
+    }
+
+    pub async fn start_components(&mut self) {
+        let controller: Arc<Ctl> = Arc::new(Controller::new(
+            self.store.clone(),
+            self.runtime.clone(),
+            Arc::new(Profiles::from_config(&self.config)),
+        ));
+        let plane = ControlPlane::start(
+            controller,
+            self.config.controller.clone(),
+            PlaneOptions { listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))), reconcile: true },
+        )
+        .await
+        .unwrap();
+        self.client = Client::new(format!("http://{}", plane.local_addr().unwrap()));
+        self.plane = Some(plane);
+    }
+
+    pub async fn stop_components(&mut self) {
+        if let Some(plane) = self.plane.take() {
+            assert!(plane.stop().await);
+        }
+    }
+
+    pub async fn shutdown(mut self) -> ShutdownReport {
+        self.stop_components().await;
+        self.manager.shutdown().await
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    pub base: String,
+    http: reqwest::Client,
+}
+
+impl Client {
+    pub fn new(base: String) -> Self {
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap();
+        Self { base, http }
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> (u16, Value) {
+        let response = request.send().await.expect("API request failed");
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap();
+        for secret in secret_values() {
+            assert!(!text.contains(&secret), "API response leaked a secret: {text}");
+        }
+        (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    pub async fn get(&self, path: &str) -> (u16, Value) {
+        self.send(self.http.get(format!("{}{path}", self.base))).await
+    }
+
+    pub async fn post(&self, path: &str, body: Option<Value>) -> (u16, Value) {
+        let mut request = self.http.post(format!("{}{path}", self.base));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        self.send(request).await
+    }
+
+    pub async fn create(&self, pipe: &Pipe, state_profile: &str) -> (u16, Value) {
+        self.post("/v1/pipelines", Some(pipe.body(state_profile))).await
+    }
+
+    pub async fn start(&self, pipe: &Pipe) -> (u16, Value) {
+        self.post(&format!("/v1/pipelines/{}/start", pipe.id), None).await
+    }
+
+    pub async fn stop(&self, pipe: &Pipe) -> (u16, Value) {
+        self.post(&format!("/v1/pipelines/{}/stop", pipe.id), None).await
+    }
+
+    pub async fn pipeline(&self, pipe: &Pipe) -> Value {
+        let (status, body) = self.get(&format!("/v1/pipelines/{}", pipe.id)).await;
+        assert_eq!(status, 200, "{body}");
+        body
+    }
+
+    pub async fn wait_for(
+        &self,
+        pipe: &Pipe,
+        deadline: Duration,
+        what: &str,
+        predicate: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let start = Instant::now();
+        loop {
+            let (status, body) = self.get(&format!("/v1/pipelines/{}", pipe.id)).await;
+            if status == 200 && predicate(&body) {
+                return body;
+            }
+            assert!(
+                start.elapsed() < deadline,
+                "{}: timed out waiting for {what}; last {body}",
+                pipe.id
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    pub async fn wait_running(&self, pipe: &Pipe) -> Value {
+        self.wait_for(pipe, Duration::from_secs(60), "running", |v| {
+            v["observed_state"] == "running" && v["condition"] == "converged"
+        })
+        .await
+    }
+
+    pub async fn wait_ready(&self, deadline: Duration) -> bool {
+        wait_until(deadline, || async {
+            let request = self.http.get(format!("{}/readyz", self.base)).send().await;
+            request.is_ok_and(|r| r.status().as_u16() == 200)
+        })
+        .await
+    }
+}
+
+pub fn run_id(view: &Value) -> String {
+    view["run"]["run_id"].as_str().unwrap_or_default().to_owned()
+}
+
+/// TCP proxy in front of the orchestration store. Disabling it drops every
+/// connection and refuses new ones: an outage of the store alone.
+pub struct StoreProxy {
+    pub port: u16,
+    enabled: Arc<AtomicBool>,
+    connections: Arc<Mutex<CancellationToken>>,
+    stop: CancellationToken,
+}
+
+impl StoreProxy {
+    pub async fn start(target: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let connections = Arc::new(Mutex::new(CancellationToken::new()));
+        let stop = CancellationToken::new();
+        let (en, conns, st) = (Arc::clone(&enabled), Arc::clone(&connections), stop.clone());
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = st.cancelled() => return,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((mut inbound, _)) = accepted else { continue };
+                if !en.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let token = conns.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                tokio::spawn(async move {
+                    let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        () = token.cancelled() => {}
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    }
+                });
+            }
+        });
+        Self { port, enabled, connections, stop }
+    }
+
+    pub fn disable(&self) {
+        self.enabled.store(false, Ordering::SeqCst);
+        let mut token = self.connections.lock().unwrap_or_else(PoisonError::into_inner);
+        token.cancel();
+        *token = CancellationToken::new();
+    }
+
+    pub fn enable(&self) {
+        self.enabled.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for StoreProxy {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.disable();
+    }
+}
+
+pub fn free_port() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
+/// The real `ro-controller` binary.
+pub struct ControllerProcess {
+    child: tokio::process::Child,
+    stderr: PathBuf,
+    stdout: PathBuf,
+    pub client: Client,
+}
+
+impl ControllerProcess {
+    pub async fn spawn(config: &std::path::Path, listen: SocketAddr, flaky_ok: bool) -> Self {
+        static RUN: AtomicU32 = AtomicU32::new(0);
+        let n = RUN.fetch_add(1, Ordering::Relaxed);
+        let stdout = config.with_extension(format!("run{n}.out"));
+        let stderr = config.with_extension(format!("run{n}.err"));
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ro-controller"));
+        command
+            .args(["run", "--config"])
+            .arg(config)
+            .env("RUST_LOG", "info")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(std::fs::File::create(&stdout).unwrap())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .kill_on_drop(true);
+        for (name, value) in secret_env(flaky_ok) {
+            command.env(name, value);
+        }
+        let child = command.spawn().expect("cannot spawn ro-controller");
+        let process =
+            Self { child, stderr, stdout, client: Client::new(format!("http://{listen}")) };
+        assert!(
+            process.client.wait_ready(Duration::from_secs(30)).await,
+            "controller did not become ready\n{}",
+            process.stderr()
+        );
+        process
+    }
+
+    pub fn signal(&self, name: &str) {
+        let pid = self.child.id().expect("controller already exited");
+        let status = std::process::Command::new("kill")
+            .arg(format!("-{name}"))
+            .arg(pid.to_string())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    pub async fn wait_exit(&mut self, deadline: Duration) -> ExitStatus {
+        match tokio::time::timeout(deadline, self.child.wait()).await {
+            Ok(status) => status.unwrap(),
+            Err(_) => {
+                let _ = self.child.kill().await;
+                panic!("controller did not exit within {deadline:?}\n{}", self.stderr());
+            }
+        }
+    }
+
+    pub fn stderr(&self) -> String {
+        std::fs::read_to_string(&self.stderr).unwrap_or_default()
+    }
+
+    pub fn stdout(&self) -> String {
+        std::fs::read_to_string(&self.stdout).unwrap_or_default()
+    }
+}

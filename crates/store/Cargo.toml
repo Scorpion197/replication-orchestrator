@@ -1,0 +1,28 @@
+[package]
+name = "ro-store"
+description = "Orchestration store: versioned PostgreSQL schema and SQLx persistence for the pipeline catalog and operator intent."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# In-memory catalog with fault injection, for controller tests.
+mem = []
+
+[dependencies]
+ro-common = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+futures-util = { workspace = true }
+
+[lints]
+workspace = true

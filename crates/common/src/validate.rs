@@ -182,6 +182,18 @@ pub(crate) fn validate(config: &Config) -> Result<(), ConfigError> {
     if issues.0.is_empty() { Ok(()) } else { Err(ConfigError::new(issues.0)) }
 }
 
+pub fn validate_endpoint(path: &str, endpoint: &PostgresEndpoint) -> Vec<ConfigIssue> {
+    let mut issues = Issues(Vec::new());
+    check_endpoint(&mut issues, path, endpoint);
+    issues.0
+}
+
+pub fn validate_clickhouse(path: &str, destination: &ClickHouseDestination) -> Vec<ConfigIssue> {
+    let mut issues = Issues(Vec::new());
+    check_clickhouse(&mut issues, path, destination);
+    issues.0
+}
+
 fn check_identifier(issues: &mut Issues, path: &str, value: &str) {
     if value.trim().is_empty() {
         issues.push(path, "must not be empty");

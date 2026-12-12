@@ -1,9 +1,110 @@
-# Decision record (Milestone 1)
+# Decision record (Milestones 1 and 2)
 
-Short records of decisions and trade-offs made while implementing M1. The
-first section answers the design questions in spec §7.
+Short records of decisions and trade-offs. The first section answers the M2
+design questions (milestone2.md §14). The M1 answers (milestone1.md §7)
+follow.
 
-## Answers to spec §7
+## Answers to M2 spec §14
+
+1. **Linearization points.** Each mutation is a single SQL statement: an
+   `INSERT` for create, and conditional `UPDATE`s for start, stop, retry and
+   failure recording (see [architecture.md](architecture.md#linearization-points)).
+   PostgreSQL row locks serialize concurrent writers, and the committed order
+   is the order of intent. There are no multi-statement transactions, so none
+   can be held across anything slow.
+2. **Identity uniqueness without alias detection.** At creation, each profile
+   resolves to a canonical scope (`host:port`, `host:port/db`,
+   `scheme://host:port`). The scope is stored with the definition and
+   unique-constrained together with the ETL identity or destination
+   namespace. Aliases (two names for one server) are explicitly not detected.
+   If a profile is later edited to point somewhere else, its pipelines are
+   blocked (`definition_unavailable`) rather than silently moved.
+3. **Simplest lossless reconciliation.** A periodic full rescan of the catalog
+   (a single `SELECT`). Notifications from the API and runtime only shorten
+   the wait. Losing one costs at most one interval.
+4. **Per-pipeline serialization without long locks.** One reconciler task per
+   control plane. A pass handles each pipeline at most once, and passes do not
+   overlap. Inside a pass, up to `action_concurrency` pipelines are worked on
+   concurrently, each by a single future. Runtime calls are synchronous and
+   non-blocking. Store calls are bounded by pool and statement timeouts. M1's
+   admission is still the final atomic check, because a status read followed
+   by a start is not atomic.
+5. **Associating outcomes with generations.** Every start passes the intent
+   generation into the runtime (`RunInfo.generation`), so a run's outcome
+   carries the generation it served. Failure writes are conditional on that
+   generation still being current. A live run that predates newer Running
+   intent is adopted (relabelled) instead of restarted, so its later failure
+   counts against the intent it now serves.
+6. **Telling failure types apart.** Internal ETL retries happen inside the
+   execution, which stays Starting or Running, so the controller sees nothing.
+   A terminal failure is an execution that ended `Failed` for the current
+   generation. A transient store error is a failed `list`, which means backoff
+   and no actions. An unknown observation is `Runtime::observe` returning
+   `Unavailable`, reported as `unknown`, with nothing started. Capacity
+   exhaustion is `waiting_for_capacity`, never a failure.
+7. **No restart loop when the failure write fails.** The failed run stays in
+   the runtime with its generation until something new is started, and nothing
+   new can start for that generation. The runtime state therefore acts as the
+   pending local marker (UT-16). The write is retried every pass.
+8. **Capacity starvation.** Stops never wait for capacity and run before
+   starts in every pass. Starts are admitted oldest intent first. A pipeline
+   whose intent was withdrawn while it waited never starts (UT-10).
+9. **Component vs process shutdown.** The `PipelineManager` and its
+   supervisors are created by `main` and are not owned by the control plane.
+   `ControlPlane` owns only the HTTP server and reconciler tasks, with its own
+   `CancellationToken` and `TaskTracker`. Process shutdown stops the control
+   plane first, then calls `PipelineManager::shutdown()`.
+10. **Readiness.** "Can this process accept and act on management requests
+    now?": the store is reachable, the reconciler is running, and the process
+    is not shutting down. It says nothing about replication health, so it
+    must not trigger a restart. In this single process, a restart would kill
+    healthy pipelines.
+11. **Testing the crash windows.** Commit, then crash before the action: start
+    a control plane with the reconciler disabled, commit through the API, stop
+    it, and start a new one with the reconciler (DB-07, plus a fake-store
+    variant). IT-07 adds a real SIGKILL just after the 202s. Terminal outcome
+    before durable recording: make the store reject writes while a run fails
+    (UT-16). The whole-process variant of that window is documented in
+    [guarantees.md](guarantees.md#crash-windows-documented-not-hidden), not
+    tested.
+12. **Path to M3.** `Runtime` already has the shape of a remote worker API:
+    register, observe, start and stop by id, carrying generation labels, with
+    `observe` allowed to fail. A remote worker would keep running its
+    executions when the controller is unreachable, because ETL never asks for
+    permission. Heartbeats would feed `observe` only and would never revoke a
+    run.
+13. **What would justify more coordination.** Moving a pipeline between
+    workers needs proof that the old worker's destination writes and ETL state
+    mutations have stopped, not just that the slot is free. Running more than
+    one controller needs a single writer per pipeline action. Neither exists
+    in M2, so neither leases nor epochs were added.
+
+## Other decisions (M2)
+
+- **Profiles in config, not in the API.** Requests name profiles, and
+  connection details plus secret references stay in local configuration. The
+  API therefore never accepts or returns credentials or host names.
+  Unrecognised JSON fields are rejected, and deserializer messages have
+  quoted values removed before they are returned.
+- **Generation starts at 1.** Creation is generation 1 (Stopped). Every
+  effective change adds one.
+- **Idempotent mutations return 200, effective ones 202.** An identical
+  create replay returns 200 with the existing resource. A conflicting one
+  returns 409 `pipeline_exists`.
+- **Last committed intent wins.** There are no optimistic preconditions on
+  start/stop. Retry requires `expected_generation` because replaying it must
+  not authorize another run.
+- **Run ids carry a process incarnation** (`<incarnation>-<n>`), so failure
+  markers stay unambiguous across restarts.
+- **`MemStore` beside `PgStore`.** It exists to inject read and write failures
+  deterministically. Atomicity is tested against real PostgreSQL (DB-01..06).
+- **Store-outage tests use a TCP proxy** instead of `docker compose stop`, so
+  they can run in parallel with tests that need the same database service.
+  The manual test uses the real `docker compose stop`.
+- **No persisted observation cache.** Observations are live and in-process,
+  so there was nothing to gain and stale data to explain.
+
+## Answers to M1 spec §7
 
 1. **Definition vs attempt.** `PipelineSpec` and `PipelineId` describe the
    durable logical pipeline. An attempt is identified by a `RunId` (unique and

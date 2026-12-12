@@ -1,0 +1,179 @@
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
+
+use chrono::Utc;
+use ro_common::PipelineId;
+
+use crate::{
+    Catalog, Created, DesiredState, FailureMarker, IdentityConflict, IntentChange,
+    PipelineDefinition, PipelineRecord, StoreError, pg::retry_rejection,
+};
+
+/// Same semantics as the PostgreSQL store, plus fault injection.
+#[derive(Debug, Clone, Default)]
+pub struct MemStore {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    rows: Mutex<BTreeMap<PipelineId, PipelineRecord>>,
+    fail_reads: AtomicBool,
+    fail_writes: AtomicBool,
+    failure_writes: AtomicUsize,
+}
+
+impl MemStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn fail_reads(&self, fail: bool) {
+        self.inner.fail_reads.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn fail_writes(&self, fail: bool) {
+        self.inner.fail_writes.store(fail, Ordering::SeqCst);
+    }
+
+    /// Attempts to call `record_failure`, successful or not.
+    pub fn failure_write_attempts(&self) -> usize {
+        self.inner.failure_writes.load(Ordering::SeqCst)
+    }
+
+    pub fn snapshot(&self, id: &PipelineId) -> Option<PipelineRecord> {
+        self.rows().get(id).cloned()
+    }
+
+    fn rows(&self) -> std::sync::MutexGuard<'_, BTreeMap<PipelineId, PipelineRecord>> {
+        self.inner.rows.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn read(&self) -> Result<(), StoreError> {
+        if self.inner.fail_reads.load(Ordering::SeqCst) {
+            return Err(StoreError::Unavailable("injected read failure".into()));
+        }
+        Ok(())
+    }
+
+    fn write(&self) -> Result<(), StoreError> {
+        if self.inner.fail_writes.load(Ordering::SeqCst) {
+            return Err(StoreError::Unavailable("injected write failure".into()));
+        }
+        Ok(())
+    }
+}
+
+fn conflict(existing: &PipelineDefinition, new: &PipelineDefinition) -> Option<IdentityConflict> {
+    if existing.source_scope == new.source_scope && existing.etl_pipeline_id == new.etl_pipeline_id
+    {
+        return Some(IdentityConflict::SlotNamespace);
+    }
+    if existing.state_scope == new.state_scope && existing.etl_pipeline_id == new.etl_pipeline_id {
+        return Some(IdentityConflict::StateNamespace);
+    }
+    if existing.destination_scope == new.destination_scope
+        && existing.destination_namespace == new.destination_namespace
+    {
+        return Some(IdentityConflict::DestinationTarget);
+    }
+    None
+}
+
+impl Catalog for MemStore {
+    async fn create(&self, definition: PipelineDefinition) -> Result<Created, StoreError> {
+        self.write()?;
+        let mut rows = self.rows();
+        if let Some(existing) = rows.get(&definition.id) {
+            return if existing.definition == definition {
+                Ok(Created::Existing(existing.clone()))
+            } else {
+                Err(StoreError::Conflict(IdentityConflict::Id))
+            };
+        }
+        if let Some(c) = rows.values().find_map(|r| conflict(&r.definition, &definition)) {
+            return Err(StoreError::Conflict(c));
+        }
+        let now = Utc::now();
+        let record = PipelineRecord {
+            definition,
+            desired: DesiredState::Stopped,
+            generation: 1,
+            failure: None,
+            created_at: now,
+            updated_at: now,
+        };
+        rows.insert(record.id().clone(), record.clone());
+        Ok(Created::New(record))
+    }
+
+    async fn get(&self, id: &PipelineId) -> Result<PipelineRecord, StoreError> {
+        self.read()?;
+        self.rows().get(id).cloned().ok_or_else(|| StoreError::NotFound(id.clone()))
+    }
+
+    async fn list(&self) -> Result<Vec<PipelineRecord>, StoreError> {
+        self.read()?;
+        Ok(self.rows().values().cloned().collect())
+    }
+
+    async fn set_desired(
+        &self,
+        id: &PipelineId,
+        desired: DesiredState,
+    ) -> Result<IntentChange, StoreError> {
+        self.write()?;
+        let mut rows = self.rows();
+        let record = rows.get_mut(id).ok_or_else(|| StoreError::NotFound(id.clone()))?;
+        let changed = record.desired != desired;
+        if changed {
+            record.desired = desired;
+            record.generation += 1;
+            record.updated_at = Utc::now();
+        }
+        Ok(IntentChange { record: record.clone(), changed })
+    }
+
+    async fn retry(
+        &self,
+        id: &PipelineId,
+        expected_generation: u64,
+    ) -> Result<PipelineRecord, StoreError> {
+        self.write()?;
+        let mut rows = self.rows();
+        let record = rows.get_mut(id).ok_or_else(|| StoreError::NotFound(id.clone()))?;
+        if !(record.is_blocked() && record.generation == expected_generation) {
+            return Err(StoreError::RetryRejected(retry_rejection(record, expected_generation)));
+        }
+        record.generation += 1;
+        record.updated_at = Utc::now();
+        Ok(record.clone())
+    }
+
+    async fn record_failure(
+        &self,
+        id: &PipelineId,
+        marker: &FailureMarker,
+    ) -> Result<bool, StoreError> {
+        self.inner.failure_writes.fetch_add(1, Ordering::SeqCst);
+        self.write()?;
+        let mut rows = self.rows();
+        let record = rows.get_mut(id).ok_or_else(|| StoreError::NotFound(id.clone()))?;
+        if record.generation != marker.generation || record.desired != DesiredState::Running {
+            return Ok(false);
+        }
+        if !record.is_blocked() {
+            record.failure = Some(marker.clone());
+        }
+        Ok(true)
+    }
+
+    async fn ping(&self) -> Result<(), StoreError> {
+        self.read()
+    }
+}

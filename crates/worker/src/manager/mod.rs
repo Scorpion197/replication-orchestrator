@@ -115,6 +115,19 @@ impl State {
     }
 }
 
+fn new_entry(spec: PipelineSpec) -> Entry {
+    Entry {
+        spec: Arc::new(spec),
+        state: LifecycleState::Pending,
+        attempts: 0,
+        run: None,
+        token: None,
+        last_error: None,
+        cleanup: CleanupState::Confirmed,
+        version: 0,
+    }
+}
+
 fn transition(entry: &mut Entry, next: LifecycleState) {
     let current = entry.state;
     assert!(
@@ -134,22 +147,8 @@ impl<R: ReplicationRuntime> PipelineManager<R> {
         let config = Config { worker: settings, pipelines };
         config.validate()?;
         let Config { worker: settings, pipelines } = config;
-        let pipelines = pipelines
-            .into_iter()
-            .map(|spec| {
-                let entry = Entry {
-                    spec: Arc::new(spec),
-                    state: LifecycleState::Pending,
-                    attempts: 0,
-                    run: None,
-                    token: None,
-                    last_error: None,
-                    cleanup: CleanupState::Confirmed,
-                    version: 0,
-                };
-                (entry.spec.id.clone(), entry)
-            })
-            .collect();
+        let pipelines =
+            pipelines.into_iter().map(|spec| (spec.id.clone(), new_entry(spec))).collect();
         let state = State {
             pipelines,
             active: 0,
@@ -171,7 +170,59 @@ impl<R: ReplicationRuntime> PipelineManager<R> {
         })
     }
 
+    pub fn register(&self, spec: PipelineSpec) -> Result<bool, ManagerError> {
+        let mut st = self.inner.lock();
+        if st.pipelines.contains_key(&spec.id) {
+            return Ok(false);
+        }
+        let mut pipelines: Vec<PipelineSpec> =
+            st.pipelines.values().map(|e| PipelineSpec::clone(&e.spec)).collect();
+        pipelines.push(spec);
+        Config { worker: self.inner.settings.clone(), pipelines: pipelines.clone() }
+            .validate()
+            .map_err(ManagerError::Rejected)?;
+        let spec = pipelines.pop().expect("pushed above");
+        let id = spec.id.clone();
+        info!(pipeline_id = %id, etl_pipeline_id = %spec.etl_pipeline_id, "pipeline registered");
+        st.pipelines.insert(id.clone(), new_entry(spec));
+        let version = st.bump(&id);
+        drop(st);
+        self.inner.changes.send_replace(version);
+        Ok(true)
+    }
+
     pub fn start(&self, id: &PipelineId) -> Result<StartAccepted, ManagerError> {
+        self.start_run(id, None)
+    }
+
+    pub fn start_for_generation(
+        &self,
+        id: &PipelineId,
+        generation: u64,
+    ) -> Result<StartAccepted, ManagerError> {
+        self.start_run(id, Some(generation))
+    }
+
+    pub fn assign_generation(&self, id: &PipelineId, run_id: RunId, generation: u64) -> bool {
+        let mut st = self.inner.lock();
+        let Some(entry) = st.pipelines.get_mut(id) else { return false };
+        if entry.current_run_id() != Some(run_id) {
+            return false;
+        }
+        if let Some(run) = entry.run.as_mut() {
+            run.generation = Some(generation);
+        }
+        let version = st.bump(id);
+        drop(st);
+        self.inner.changes.send_replace(version);
+        true
+    }
+
+    fn start_run(
+        &self,
+        id: &PipelineId,
+        generation: Option<u64>,
+    ) -> Result<StartAccepted, ManagerError> {
         let inner = &self.inner;
         let mut st = inner.lock();
         let limit = inner.settings.max_active_executions;
@@ -205,6 +256,7 @@ impl<R: ReplicationRuntime> PipelineManager<R> {
             ready_at: None,
             ended_at: None,
             stop_requested: false,
+            generation,
         });
         let spec = Arc::clone(&entry.spec);
         st.next_run_id += 1;

@@ -80,6 +80,7 @@ pub struct RunInfo {
     pub ready_at: Option<SystemTime>,
     pub ended_at: Option<SystemTime>,
     pub stop_requested: bool,
+    pub generation: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

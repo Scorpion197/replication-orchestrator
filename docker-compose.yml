@@ -1,4 +1,4 @@
-# Local development / integration-test infrastructure for Milestone 1.
+# Local development / integration-test infrastructure (Milestones 1 and 2).
 #
 # Every credential in this file is a throwaway development value; never reuse
 # them outside a local machine. Image versions are pinned to ones exercised by
@@ -57,6 +57,26 @@ services:
       timeout: 5s
       retries: 30
 
+  # Orchestration store (M2): pipeline catalog and operator intent. A separate
+  # service so it can be stopped without touching the source or ETL state.
+  orchestration-db:
+    image: postgres:18.1
+    init: true
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres-dev-password
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:${RO_ORCH_PG_PORT:-5442}:5432"
+    volumes:
+      - orchestration_pg_data:/var/lib/postgresql
+      - ./infra/orchestration-db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d orchestration"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
   clickhouse:
     image: clickhouse/clickhouse-server:26.4
     environment:
@@ -81,3 +101,4 @@ volumes:
   source_pg_data:
   state_pg_data:
   clickhouse_data:
+  orchestration_pg_data:
