@@ -1,12 +1,10 @@
 use std::{collections::BTreeSet, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
 use ro_common::{EnvSecrets, SecretRef, SecretResolver};
-use ro_controller::{
-    AppConfig, ControlPlane, Controller, LocalRuntime, PlaneOptions, Profiles, new_incarnation,
-};
-use ro_replication::etl_runtime::{EtlRuntime, prepare_source};
+use ro_controller::{AppConfig, ControlPlane, Controller, Fleet, PlaneOptions, Profiles};
+use ro_protocol::GrpcWorker;
+use ro_replication::etl_runtime::prepare_source;
 use ro_store::{PgStore, StoreError};
-use ro_worker::{PipelineManager, ShutdownReport, logging};
 use tracing::{error, info, warn};
 
 const USAGE: &str = "\
@@ -50,7 +48,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    logging::init();
+    init_logging();
     let Some(path) = args.config.clone() else {
         eprintln!("error: --config is required\n{USAGE}");
         return ExitCode::from(2);
@@ -164,25 +162,28 @@ async fn run(config: AppConfig) -> ExitCode {
     };
     info!(store = %config.store.describe(), "orchestration store migrated");
 
-    // The worker runtime outlives the management components.
-    let manager = match PipelineManager::new(
-        EtlRuntime::new(Arc::new(EnvSecrets)),
-        config.worker.clone(),
-        Vec::new(),
-    ) {
-        Ok(manager) => manager,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::from(2);
-        }
-    };
-    let incarnation = new_incarnation();
-    let runtime = LocalRuntime::new(manager.clone(), incarnation.clone());
-    let controller =
-        Arc::new(Controller::new(store.clone(), runtime, Arc::new(Profiles::from_config(&config))));
+    let mut fleet_error = None;
+    let fleet = Fleet::new(&config.workers, &config.controller, |entry| {
+        GrpcWorker::new(&entry.endpoint, config.controller.rpc_timeout()).unwrap_or_else(|err| {
+            fleet_error = Some(err);
+            GrpcWorker::new("http://127.0.0.1:1", config.controller.rpc_timeout()).expect("valid")
+        })
+    });
+    if let Some(err) = fleet_error {
+        error!(error = %err, "invalid worker roster");
+        return ExitCode::from(2);
+    }
+    if config.workers.is_empty() {
+        warn!("the worker roster is empty; pipelines cannot be assigned or executed");
+    }
+    let controller = Arc::new(Controller::new(
+        store.clone(),
+        fleet,
+        Arc::new(Profiles::from_config(&config)),
+        config.controller.clone(),
+    ));
     let plane = match ControlPlane::start(
         controller,
-        config.controller.clone(),
         PlaneOptions { listen: Some(config.controller.listen), reconcile: true },
     )
     .await
@@ -193,27 +194,30 @@ async fn run(config: AppConfig) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    info!(%incarnation, max_active_executions = config.worker.max_active_executions,
-        "controller started");
+    let roster: Vec<&str> = config.workers.iter().map(|w| w.id.as_str()).collect();
+    info!(?roster, "controller started");
 
     let trigger = termination_signal().await;
-    info!(trigger, "shutdown requested; desired states are left unchanged");
-    plane.stop().await;
-    let report = tokio::select! {
-        report = manager.shutdown() => report,
-        second = termination_signal() => {
-            error!(signal = second, "second termination signal; exiting without clean shutdown");
-            return ExitCode::from(130);
-        }
-    };
+    info!(trigger, "shutdown requested; workers and their executions are left running");
+    let stopped = plane.stop().await;
     store.close().await;
-    print_report(&report);
-    if report.is_clean() {
-        info!("shutdown completed cleanly");
+    if stopped {
+        info!("controller stopped");
         ExitCode::SUCCESS
     } else {
-        error!("shutdown completed WITHOUT a clean result");
+        error!("controller stopped WITHOUT all components finishing");
         ExitCode::from(1)
+    }
+}
+
+fn init_logging() {
+    use tracing_subscriber::{EnvFilter, fmt};
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let json = std::env::var("RO_LOG_FORMAT").is_ok_and(|v| v.eq_ignore_ascii_case("json"));
+    let builder = fmt().with_env_filter(filter).with_writer(std::io::stderr).with_target(true);
+    let result = if json { builder.json().try_init() } else { builder.try_init() };
+    if let Err(err) = result {
+        eprintln!("logging already initialised: {err}");
     }
 }
 
@@ -236,24 +240,4 @@ async fn termination_signal() -> &'static str {
 async fn termination_signal() -> &'static str {
     let _ = tokio::signal::ctrl_c().await;
     "ctrl-c"
-}
-
-fn print_report(report: &ShutdownReport) {
-    println!("shutdown report: clean={}", report.is_clean());
-    for outcome in &report.outcomes {
-        let error = outcome
-            .error
-            .as_ref()
-            .map_or_else(String::new, |e| format!(" error=[{}: {}]", e.kind, e.message));
-        println!(
-            "  {} run={} final_state={} cleanup={:?}{error}",
-            outcome.id, outcome.run_id, outcome.final_state, outcome.cleanup
-        );
-    }
-    if report.unconfirmed_tasks > 0 {
-        println!("  unconfirmed aborted tasks: {}", report.unconfirmed_tasks);
-    }
-    if report.timed_out {
-        println!("  executions still running at the shutdown deadline");
-    }
 }

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use ro_common::{CleanupState, LifecycleState, PipelineStatus, RunId};
+use ro_protocol::{Execution, Intent, WorkerInfo};
 use ro_store::{DesiredState, FailureMarker, PipelineRecord};
-use ro_worker::WorkerStatus;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -35,6 +35,7 @@ pub enum Condition {
     Converged,
     Pending,
     WaitingForCapacity,
+    WaitingForAssignment,
     Blocked,
     Unknown,
 }
@@ -42,9 +43,8 @@ pub enum Condition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     None,
-    Start,
-    Stop,
-    Adopt(RunId),
+    /// Send this intent at the record's generation to the bound worker.
+    Dispatch(Intent),
     RecordFailure(FailureMarker),
 }
 
@@ -57,20 +57,38 @@ pub struct Assessment {
     pub action: Action,
 }
 
+/// What the controller currently knows about the pipeline's worker.
 #[derive(Debug, Clone, Copy)]
-pub enum Observation<'a> {
-    Unavailable,
-    Absent,
-    Present(&'a PipelineStatus),
+pub enum Placement<'a> {
+    Unassigned,
+    /// No trustworthy observation (unreachable, stale, not yet observed).
+    Unobserved {
+        reason: &'static str,
+        detail: &'a str,
+    },
+    /// Reachable, but the responding process may not receive commands.
+    Blocked {
+        reason: &'static str,
+        detail: &'a str,
+    },
+    /// Fresh, verified inventory of the authorized incarnation.
+    Observed {
+        incarnation: &'a str,
+        info: &'a WorkerInfo,
+        execution: Option<&'a Execution>,
+    },
 }
 
 #[derive(Debug)]
 pub struct Inputs<'a> {
     pub record: &'a PipelineRecord,
-    pub observation: Observation<'a>,
-    pub worker: Option<WorkerStatus>,
+    pub placement: Placement<'a>,
     /// Why the stored definition cannot currently be executed, if it cannot.
     pub definition_error: Option<&'a str>,
+}
+
+pub fn run_label(incarnation: &str, run_id: RunId) -> String {
+    format!("{incarnation}-{run_id}")
 }
 
 fn a(
@@ -89,57 +107,124 @@ impl Assessment {
     }
 }
 
-/// Compares committed intent with one runtime observation. Pure: the API
-/// uses it to report status, the reconciler to choose an action.
-pub fn assess(input: &Inputs<'_>, run_label: impl Fn(RunId) -> String) -> Assessment {
+/// Compares committed intent with one observation. Pure: the API uses it to
+/// report status, the reconciler to choose an action.
+pub fn assess(input: &Inputs<'_>) -> Assessment {
+    use Condition as C;
+    let record = input.record;
+    let (incarnation, info, execution) = match input.placement {
+        Placement::Unassigned => {
+            return if record.desired == DesiredState::Running {
+                a(
+                    ObservedState::Stopped,
+                    C::WaitingForAssignment,
+                    "waiting_for_assignment",
+                    Action::None,
+                )
+                .with("not bound to a worker; nothing executes until it is assigned")
+            } else {
+                a(ObservedState::Stopped, C::Converged, "stopped_unassigned", Action::None)
+            };
+        }
+        Placement::Unobserved { reason, detail } => {
+            return a(ObservedState::Unknown, C::Unknown, reason, Action::None).with(detail);
+        }
+        Placement::Blocked { reason, detail } => {
+            return a(ObservedState::Unknown, C::Blocked, reason, Action::None).with(detail);
+        }
+        Placement::Observed { incarnation, info, execution } => (incarnation, info, execution),
+    };
+    let known = execution.map_or(0, |e| e.watermark.generation);
+    if known > record.generation {
+        return a(ObservedState::Unknown, C::Blocked, "worker_ahead_of_catalog", Action::None)
+            .with(format!(
+                "the worker has applied generation {known}, newer than the catalog's {}",
+                record.generation
+            ));
+    }
+    let status = execution.and_then(|e| e.status.as_ref());
+    match record.desired {
+        DesiredState::Stopped => stopped(record, incarnation, execution, status, known),
+        DesiredState::Running => running(input, incarnation, info, execution, status, known),
+    }
+}
+
+fn stopped(
+    record: &PipelineRecord,
+    incarnation: &str,
+    execution: Option<&Execution>,
+    status: Option<&PipelineStatus>,
+    known: u64,
+) -> Assessment {
+    use Condition as C;
+    use LifecycleState as L;
+    let state = status.map_or(L::Stopped, |s| s.state);
+    // Registered but never started is stopped from the operator's point of view.
+    let observed =
+        if state == L::Pending { ObservedState::Stopped } else { ObservedState::from(state) };
+    if known < record.generation {
+        // Without a dispatch to this incarnation no start can be in flight.
+        let dispatched = record.dispatch.as_ref().is_some_and(|d| d.incarnation == incarnation);
+        if execution.is_none() && !dispatched {
+            return a(observed, C::Converged, "stopped", Action::None);
+        }
+        let reason = if state.is_active() { "stop_pending" } else { "stop_barrier_pending" };
+        return a(observed, C::Pending, reason, Action::Dispatch(Intent::Stopped));
+    }
+    let stop_requested = status.and_then(|s| s.run.as_ref()).is_some_and(|r| r.stop_requested);
+    match state {
+        L::Starting | L::Running if !stop_requested => {
+            a(observed, C::Pending, "stop_pending", Action::Dispatch(Intent::Stopped))
+        }
+        L::Starting | L::Running | L::Stopping => a(observed, C::Pending, "stopping", Action::None),
+        L::Pending | L::Stopped => a(observed, C::Converged, "stopped", Action::None),
+        L::Failed if status.is_none_or(|s| s.cleanup == CleanupState::Confirmed) => {
+            a(observed, C::Converged, "stopped_after_failure", Action::None)
+        }
+        L::Failed => a(observed, C::Blocked, "cleanup_unconfirmed", Action::None)
+            .with("the last execution's cleanup was not confirmed; restart the worker process"),
+    }
+}
+
+fn running(
+    input: &Inputs<'_>,
+    incarnation: &str,
+    info: &WorkerInfo,
+    execution: Option<&Execution>,
+    status: Option<&PipelineStatus>,
+    known: u64,
+) -> Assessment {
     use Condition as C;
     use LifecycleState as L;
     let record = input.record;
     let generation = record.generation;
-
-    let status = match input.observation {
-        Observation::Unavailable => {
-            return a(
-                ObservedState::Unknown,
-                C::Unknown,
-                "runtime_observation_unavailable",
-                Action::None,
-            )
-            .with("no trustworthy observation; no action is taken until one is available");
-        }
-        Observation::Absent => None,
-        Observation::Present(status) => Some(status),
-    };
     let state = status.map_or(L::Stopped, |s| s.state);
     let observed = ObservedState::from(state);
-    let cleanup_confirmed = status.is_none_or(|s| s.cleanup == CleanupState::Confirmed);
     let run = status.and_then(|s| s.run.as_ref());
-
-    if record.desired == DesiredState::Stopped {
-        return match state {
-            L::Starting | L::Running => a(observed, C::Pending, "stop_pending", Action::Stop),
-            L::Stopping => a(observed, C::Pending, "stopping", Action::None),
-            L::Pending | L::Stopped => a(observed, C::Converged, "stopped", Action::None),
-            L::Failed if cleanup_confirmed => {
-                a(observed, C::Converged, "stopped_after_failure", Action::None)
-            }
-            L::Failed => a(observed, C::Blocked, "cleanup_unconfirmed", Action::None)
-                .with("the last execution's cleanup was not confirmed; restart the process"),
-        };
-    }
+    let behind = known < generation;
+    let cleanup_confirmed = status.is_none_or(|s| s.cleanup == CleanupState::Confirmed);
 
     match state {
         L::Starting | L::Running => {
-            let condition = if state == L::Running { C::Converged } else { C::Pending };
-            let reason = if state == L::Running { "running" } else { "starting" };
             let run = run.expect("active execution has a run");
-            if run.generation != Some(generation) && !run.stop_requested {
-                return a(observed, condition, reason, Action::Adopt(run.run_id));
+            if run.generation == Some(generation) {
+                return if state == L::Running {
+                    a(observed, C::Converged, "running", Action::None)
+                } else {
+                    a(observed, C::Pending, "starting", Action::None)
+                };
             }
-            a(observed, condition, reason, Action::None)
+            if behind {
+                // The worker adopts a live compatible run instead of restarting it.
+                return a(observed, C::Pending, "adopt_pending", Action::Dispatch(Intent::Running));
+            }
+            a(observed, C::Pending, "starting", Action::None)
         }
-        L::Stopping => a(observed, C::Pending, "previous_run_stopping", Action::None)
-            .with("waiting for the previous execution to finish before starting again"),
+        L::Stopping => {
+            let action = if behind { Action::Dispatch(Intent::Running) } else { Action::None };
+            a(observed, C::Pending, "previous_run_stopping", action)
+                .with("waiting for the previous execution to finish before starting again")
+        }
         L::Failed if run.is_some_and(|r| r.generation == Some(generation)) => {
             let status = status.expect("failed state is observed");
             let durable = record.is_blocked();
@@ -150,7 +235,7 @@ pub fn assess(input: &Inputs<'_>, run_label: impl Fn(RunId) -> String) -> Assess
                 Action::None,
             );
             if !durable {
-                out.action = Action::RecordFailure(marker(status, generation, &run_label));
+                out.action = Action::RecordFailure(marker(status, generation, incarnation));
             }
             let message = status.last_error.as_ref().map_or_else(
                 || "execution failed".to_owned(),
@@ -164,29 +249,29 @@ pub fn assess(input: &Inputs<'_>, run_label: impl Fn(RunId) -> String) -> Assess
                 .with(format!("{}: {}; retry required", failure.kind, failure.message))
         }
         _ if !cleanup_confirmed => a(observed, C::Blocked, "cleanup_unconfirmed", Action::None)
-            .with("the previous execution's cleanup was not confirmed; restart the process"),
+            .with("the previous execution's cleanup was not confirmed; restart the worker process"),
         _ if input.definition_error.is_some() => {
             a(observed, C::Blocked, "definition_unavailable", Action::None)
                 .with(input.definition_error.unwrap_or_default())
         }
-        _ => match input.worker {
-            Some(w) if w.shutting_down => {
-                a(observed, C::Pending, "worker_shutting_down", Action::None)
-            }
-            Some(w) if w.active_executions >= w.max_active_executions => {
-                a(observed, C::WaitingForCapacity, "worker_capacity_exhausted", Action::None)
-            }
-            None => a(observed, C::Unknown, "runtime_observation_unavailable", Action::None),
-            Some(_) => a(observed, C::Pending, "start_pending", Action::Start),
-        },
+        _ if info.draining => a(observed, C::Pending, "worker_draining", Action::None)
+            .with("the worker is shutting down and refuses new starts"),
+        _ if !behind && execution.is_some_and(|e| e.watermark.admitted_run.is_some()) => {
+            let run = execution.and_then(|e| e.watermark.admitted_run).expect("checked");
+            a(observed, C::Pending, "admitted_run_ended", Action::None).with(format!(
+                "run {} of this generation ended without a stop intent; it is not restarted \
+                 automatically",
+                run_label(incarnation, run)
+            ))
+        }
+        _ if info.active_executions >= info.max_active_executions => {
+            a(observed, C::WaitingForCapacity, "worker_capacity_exhausted", Action::None)
+        }
+        _ => a(observed, C::Pending, "start_pending", Action::Dispatch(Intent::Running)),
     }
 }
 
-fn marker(
-    status: &PipelineStatus,
-    generation: u64,
-    run_label: &impl Fn(RunId) -> String,
-) -> FailureMarker {
+fn marker(status: &PipelineStatus, generation: u64, incarnation: &str) -> FailureMarker {
     let run_id = status.run.as_ref().map(|r| r.run_id).unwrap_or(RunId(0));
     let (kind, message, at) = match &status.last_error {
         Some(e) => (e.kind.to_string(), e.message.clone(), DateTime::<Utc>::from(e.at)),
@@ -194,7 +279,7 @@ fn marker(
     };
     FailureMarker {
         generation,
-        run: run_label(run_id),
+        run: run_label(incarnation, run_id),
         kind,
         message,
         cleanup_confirmed: status.cleanup == CleanupState::Confirmed,
@@ -206,7 +291,9 @@ fn marker(
 mod tests {
     use std::time::SystemTime;
 
-    use ro_common::{ErrorReport, FailureKind, RunInfo};
+    use ro_common::{ErrorReport, FailureKind, PipelineId, RunInfo};
+    use ro_protocol::Watermark;
+    use ro_store::{Assignment, Dispatch};
 
     use super::*;
     use crate::profiles::tests::{profiles, request};
@@ -217,6 +304,12 @@ mod tests {
             desired,
             generation,
             failure: None,
+            assignment: Some(Assignment {
+                worker_id: "w".into(),
+                assignment_id: "as".into(),
+                assigned_at: Utc::now(),
+            }),
+            dispatch: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -234,7 +327,7 @@ mod tests {
                 started_at: SystemTime::now(),
                 ready_at: None,
                 ended_at: None,
-                stop_requested: false,
+                stop_requested: state == LifecycleState::Stopping,
                 generation: Some(run_generation),
             }),
             last_error: (state == LifecycleState::Failed).then(|| ErrorReport {
@@ -248,56 +341,135 @@ mod tests {
         }
     }
 
-    fn worker(active: usize) -> Option<WorkerStatus> {
-        Some(WorkerStatus {
+    fn info(active: usize) -> WorkerInfo {
+        WorkerInfo {
+            worker_id: "w".into(),
+            incarnation: "inc".into(),
+            protocol_version: 1,
             active_executions: active,
             max_active_executions: 2,
             unconfirmed_tasks: 0,
-            shutting_down: false,
-        })
+            draining: false,
+            started_at: SystemTime::now(),
+        }
     }
 
-    fn run(record: &PipelineRecord, obs: Observation<'_>, active: usize) -> Assessment {
-        assess(
-            &Inputs { record, observation: obs, worker: worker(active), definition_error: None },
-            |r| format!("x-{r}"),
-        )
+    fn exec(
+        known: u64,
+        intent: Intent,
+        admitted: bool,
+        status: Option<PipelineStatus>,
+    ) -> Execution {
+        Execution {
+            pipeline_id: PipelineId::new("orders").unwrap(),
+            assignment_id: "as".into(),
+            watermark: Watermark {
+                generation: known,
+                intent,
+                admitted_run: admitted.then_some(RunId(7)),
+            },
+            status,
+        }
+    }
+
+    fn run(record: &PipelineRecord, execution: Option<&Execution>, active: usize) -> Assessment {
+        let info = info(active);
+        assess(&Inputs {
+            record,
+            placement: Placement::Observed { incarnation: "inc", info: &info, execution },
+            definition_error: None,
+        })
     }
 
     #[test]
     fn decision_table() {
         use DesiredState::{Running as R, Stopped as S};
+        use Intent::{Running as IR, Stopped as IS};
         use LifecycleState as L;
-        let present = |s: &PipelineStatus| run(&record(R, 3), Observation::Present(s), 1);
+        let dispatch = |i| Action::Dispatch(i);
 
-        assert_eq!(run(&record(R, 3), Observation::Absent, 0).action, Action::Start);
-        assert_eq!(
-            run(&record(R, 3), Observation::Absent, 2).condition,
-            Condition::WaitingForCapacity
-        );
-        assert_eq!(present(&status(L::Starting, 3)).action, Action::None);
-        assert_eq!(present(&status(L::Running, 3)).condition, Condition::Converged);
-        assert_eq!(present(&status(L::Running, 2)).action, Action::Adopt(RunId(7)));
-        assert_eq!(present(&status(L::Stopping, 2)).reason, "previous_run_stopping");
-        assert_eq!(present(&status(L::Stopped, 2)).action, Action::Start);
-        assert_eq!(present(&status(L::Failed, 2)).action, Action::Start);
-        let failed = present(&status(L::Failed, 3));
+        // Running intent.
+        assert_eq!(run(&record(R, 3), None, 0).action, dispatch(IR));
+        assert_eq!(run(&record(R, 3), None, 2).condition, Condition::WaitingForCapacity);
+        let e = exec(3, IR, true, Some(status(L::Starting, 3)));
+        assert_eq!(run(&record(R, 3), Some(&e), 1).action, Action::None);
+        let e = exec(3, IR, true, Some(status(L::Running, 3)));
+        assert_eq!(run(&record(R, 3), Some(&e), 1).condition, Condition::Converged);
+        let e = exec(2, IR, true, Some(status(L::Running, 2)));
+        assert_eq!(run(&record(R, 3), Some(&e), 1).action, dispatch(IR));
+        let e = exec(2, IS, false, Some(status(L::Stopping, 1)));
+        let out = run(&record(R, 3), Some(&e), 1);
+        assert_eq!((out.reason, out.action), ("previous_run_stopping", dispatch(IR)));
+        let e = exec(3, IR, false, Some(status(L::Stopping, 1)));
+        assert_eq!(run(&record(R, 3), Some(&e), 1).action, Action::None);
+        // Same generation, nothing admitted yet (capacity was full): replay.
+        let e = exec(3, IR, false, Some(status(L::Stopped, 1)));
+        assert_eq!(run(&record(R, 3), Some(&e), 0).action, dispatch(IR));
+        // Admitted run of this generation ended on its own: not restarted.
+        let e = exec(3, IR, true, Some(status(L::Stopped, 3)));
+        assert_eq!(run(&record(R, 3), Some(&e), 0).reason, "admitted_run_ended");
+        let e = exec(3, IR, true, Some(status(L::Failed, 3)));
+        let failed = run(&record(R, 3), Some(&e), 0);
         assert_eq!(failed.condition, Condition::Blocked);
         assert!(
-            matches!(failed.action, Action::RecordFailure(ref m) if m.generation == 3 && m.run == "x-7")
+            matches!(failed.action, Action::RecordFailure(ref m) if m.generation == 3 && m.run == "inc-7")
         );
-        assert_eq!(run(&record(R, 3), Observation::Unavailable, 0).condition, Condition::Unknown);
+        let e = exec(2, IR, true, Some(status(L::Failed, 2)));
+        assert_eq!(run(&record(R, 3), Some(&e), 0).action, dispatch(IR));
 
-        let stopped = |s: &PipelineStatus| run(&record(S, 4), Observation::Present(s), 1);
-        assert_eq!(stopped(&status(L::Running, 3)).action, Action::Stop);
-        assert_eq!(stopped(&status(L::Starting, 3)).action, Action::Stop);
-        assert_eq!(stopped(&status(L::Stopping, 3)).action, Action::None);
-        assert_eq!(stopped(&status(L::Stopped, 3)).condition, Condition::Converged);
-        assert_eq!(stopped(&status(L::Failed, 3)).condition, Condition::Converged);
+        // Stopped intent.
+        assert_eq!(run(&record(S, 4), None, 0).condition, Condition::Converged);
+        let mut sent = record(S, 4);
+        sent.dispatch = Some(Dispatch {
+            worker_id: "w".into(),
+            incarnation: "inc".into(),
+            generation: 3,
+            intent: DesiredState::Running,
+            command_id: "c".into(),
+            dispatched_at: Utc::now(),
+        });
+        let out = run(&sent, None, 0);
+        assert_eq!((out.reason, out.action), ("stop_barrier_pending", dispatch(IS)));
+        let e = exec(3, IR, true, Some(status(L::Running, 3)));
+        assert_eq!(run(&record(S, 4), Some(&e), 1).action, dispatch(IS));
+        let e = exec(4, IS, false, Some(status(L::Stopping, 3)));
+        assert_eq!(run(&record(S, 4), Some(&e), 1).reason, "stopping");
+        let e = exec(4, IS, false, Some(status(L::Stopped, 3)));
+        assert_eq!(run(&record(S, 4), Some(&e), 0).condition, Condition::Converged);
         let mut dirty = status(L::Failed, 3);
         dirty.cleanup = CleanupState::Unconfirmed;
-        assert_eq!(stopped(&dirty).condition, Condition::Blocked);
-        assert_eq!(run(&record(S, 4), Observation::Absent, 0).condition, Condition::Converged);
+        let e = exec(4, IS, false, Some(dirty));
+        assert_eq!(run(&record(S, 4), Some(&e), 0).condition, Condition::Blocked);
+
+        // A worker ahead of the catalog is never acted on.
+        let e = exec(9, IR, true, Some(status(L::Running, 9)));
+        assert_eq!(run(&record(R, 3), Some(&e), 1).reason, "worker_ahead_of_catalog");
+    }
+
+    #[test]
+    fn placement_without_trustworthy_observation_takes_no_action() {
+        let mut unassigned = record(DesiredState::Running, 2);
+        unassigned.assignment = None;
+        let out = assess(&Inputs {
+            record: &unassigned,
+            placement: Placement::Unassigned,
+            definition_error: None,
+        });
+        assert_eq!((out.condition, out.action), (Condition::WaitingForAssignment, Action::None));
+        for placement in [
+            Placement::Unobserved { reason: "worker_unreachable", detail: "x" },
+            Placement::Blocked { reason: "worker_recovery_required", detail: "x" },
+        ] {
+            for desired in [DesiredState::Running, DesiredState::Stopped] {
+                let out = assess(&Inputs {
+                    record: &record(desired, 2),
+                    placement,
+                    definition_error: None,
+                });
+                assert_eq!(out.action, Action::None);
+                assert_eq!(out.observed, ObservedState::Unknown);
+            }
+        }
     }
 
     #[test]
@@ -305,33 +477,28 @@ mod tests {
         let mut blocked = record(DesiredState::Running, 3);
         blocked.failure = Some(FailureMarker {
             generation: 3,
-            run: "x-1".into(),
+            run: "inc-1".into(),
             kind: "StartupFailed".into(),
             message: "boom".into(),
             cleanup_confirmed: true,
             at: Utc::now(),
         });
-        let out = run(&blocked, Observation::Absent, 0);
+        let out = run(&blocked, None, 0);
         assert_eq!(
             (out.condition, out.reason, out.action),
             (Condition::Blocked, "terminal_failure", Action::None)
         );
-
-        let fresh = record(DesiredState::Running, 3);
         let mut dirty = status(LifecycleState::Failed, 2);
         dirty.cleanup = CleanupState::Unconfirmed;
-        let out = run(&fresh, Observation::Present(&dirty), 0);
+        let e = exec(2, Intent::Running, true, Some(dirty));
+        let out = run(&record(DesiredState::Running, 3), Some(&e), 0);
         assert_eq!((out.reason, out.action), ("cleanup_unconfirmed", Action::None));
-
-        let out = assess(
-            &Inputs {
-                record: &fresh,
-                observation: Observation::Absent,
-                worker: worker(0),
-                definition_error: Some("profile gone"),
-            },
-            |r| r.to_string(),
-        );
+        let info = info(0);
+        let out = assess(&Inputs {
+            record: &record(DesiredState::Running, 3),
+            placement: Placement::Observed { incarnation: "inc", info: &info, execution: None },
+            definition_error: Some("profile gone"),
+        });
         assert_eq!((out.reason, out.action), ("definition_unavailable", Action::None));
     }
 }

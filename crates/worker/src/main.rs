@@ -3,15 +3,19 @@ use std::{collections::BTreeSet, path::PathBuf, process::ExitCode, sync::Arc};
 use ro_common::{Config, EnvSecrets, PipelineId, SecretRef, SecretResolver};
 use ro_replication::etl_runtime::{EtlRuntime, prepare_source};
 use ro_worker::{
-    PipelineManager, ShutdownReport,
+    Agent, AgentSettings, PipelineManager, ShutdownReport,
     console::{self, ConsoleExit},
     logging,
+    managed::ManagedConfig,
+    new_incarnation,
 };
 use tokio::io::BufReader;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 const USAGE: &str = "\
 usage:
+  ro-worker serve --config <file>          managed mode: commands come from ro-controller
   ro-worker run --config <file> [--start all|<id>[,<id>...]] [--no-console]
   ro-worker validate --config <file>
   ro-worker prepare-source --config <file> --admin-user <role> --admin-password-env <VAR>";
@@ -62,6 +66,31 @@ fn main() -> ExitCode {
         eprintln!("error: --config is required\n{USAGE}");
         return ExitCode::from(2);
     };
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("error: cannot start Tokio runtime: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let managed = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .is_some_and(|table| table.contains_key("agent"));
+    if args.command == "serve" || (args.command == "validate" && managed) {
+        let config = match ManagedConfig::load(&path) {
+            Ok(config) => config,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(2);
+            }
+        };
+        if args.command == "serve" {
+            return runtime.block_on(serve(config));
+        }
+        println!("managed configuration valid: worker {}", config.agent.id);
+        return report_missing(config.profiles.secret_refs());
+    }
     let config = match Config::load(&path) {
         Ok(config) => config,
         Err(err) => {
@@ -70,13 +99,6 @@ fn main() -> ExitCode {
         }
     };
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-        Ok(runtime) => runtime,
-        Err(err) => {
-            eprintln!("error: cannot start Tokio runtime: {err}");
-            return ExitCode::from(2);
-        }
-    };
     match args.command.as_str() {
         "validate" => {
             println!("configuration valid: {} pipeline(s)", config.pipelines.len());
@@ -89,6 +111,17 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn report_missing(refs: Vec<(String, &SecretRef)>) -> ExitCode {
+    let missing: BTreeSet<String> = refs
+        .into_iter()
+        .filter_map(|(path, r)| EnvSecrets.resolve(r).err().map(|e| format!("{path}: {e}")))
+        .collect();
+    for line in &missing {
+        eprintln!("error: {line}");
+    }
+    if missing.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(2) }
 }
 
 fn report_missing_secrets(config: &Config) -> ExitCode {
@@ -163,6 +196,91 @@ async fn termination_signal() -> &'static str {
 async fn termination_signal() -> &'static str {
     let _ = tokio::signal::ctrl_c().await;
     "ctrl-c"
+}
+
+async fn serve(config: ManagedConfig) -> ExitCode {
+    let missing: BTreeSet<String> = config
+        .profiles
+        .secret_refs()
+        .into_iter()
+        .filter_map(|(path, r)| EnvSecrets.resolve(r).err().map(|e| format!("{path}: {e}")))
+        .collect();
+    if !missing.is_empty() {
+        for line in missing {
+            eprintln!("error: {line}");
+        }
+        return ExitCode::from(2);
+    }
+    let manager = match PipelineManager::new(
+        EtlRuntime::new(Arc::new(EnvSecrets)),
+        config.worker.clone(),
+        Vec::new(),
+    ) {
+        Ok(manager) => manager,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let incarnation = new_incarnation();
+    let agent = Agent::new(
+        manager.clone(),
+        config.profiles.clone(),
+        AgentSettings {
+            worker_id: config.agent.id.clone(),
+            max_pipelines: config.agent.max_pipelines,
+        },
+        incarnation.clone(),
+    );
+    let listener = match tokio::net::TcpListener::bind(config.agent.listen).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            error!(listen = %config.agent.listen, error = %err, "cannot bind the worker RPC port");
+            return ExitCode::from(2);
+        }
+    };
+    if !config.agent.listen.ip().is_loopback() {
+        warn!(listen = %config.agent.listen,
+            "worker RPC bound to a non-loopback address; it has no authentication or TLS");
+    }
+    let stop_rpc = CancellationToken::new();
+    let server = tokio::spawn(ro_protocol::serve(
+        agent.clone(),
+        listener,
+        stop_rpc.clone().cancelled_owned(),
+    ));
+    info!(worker_id = %config.agent.id, %incarnation, listen = %config.agent.listen,
+        max_active_executions = config.worker.max_active_executions, "worker serving");
+    println!(
+        "worker {} incarnation {incarnation} listening on {}",
+        config.agent.id, config.agent.listen
+    );
+
+    let trigger = termination_signal().await;
+    info!(trigger, "shutdown requested; draining owned executions (desired state is not changed)");
+    agent.begin_drain();
+    let report = tokio::select! {
+        report = manager.shutdown() => report,
+        second = termination_signal() => {
+            error!(signal = second, "second termination signal; exiting without clean shutdown");
+            return ExitCode::from(130);
+        }
+    };
+    stop_rpc.cancel();
+    match tokio::time::timeout(std::time::Duration::from_secs(5), server).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(err))) => warn!(error = %err, "worker RPC server stopped with an error"),
+        Ok(Err(err)) => warn!(error = %err, "worker RPC server task failed"),
+        Err(_) => warn!("worker RPC server did not stop in time"),
+    }
+    print_report(&report);
+    if report.is_clean() {
+        info!("worker shutdown completed cleanly");
+        ExitCode::SUCCESS
+    } else {
+        error!("worker shutdown completed WITHOUT a clean result");
+        ExitCode::from(1)
+    }
 }
 
 async fn run_worker(args: &Args, config: Config) -> ExitCode {

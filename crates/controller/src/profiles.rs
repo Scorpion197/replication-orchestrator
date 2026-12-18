@@ -1,11 +1,10 @@
 use ro_common::{
-    Config, ConfigIssue, DestinationConfig, EtlPipelineId, PipelineId, PipelineSpec,
-    RuntimeOptions, WorkerSettings,
+    Config, ConfigIssue, EtlPipelineId, PipelineDefinition, PipelineId, PipelineSpec,
+    ProfilesConfig, RuntimeOptions, WorkerSettings, profiles::scopes,
 };
-use ro_store::PipelineDefinition;
 use serde::Deserialize;
 
-use crate::config::{AppConfig, ProfilesConfig};
+use crate::config::AppConfig;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,22 +20,21 @@ pub struct CreatePipeline {
     pub options: Option<RuntimeOptions>,
 }
 
-/// Turns profile names into connection settings. Credentials stay as
-/// references and are resolved only when an execution starts.
+/// Validates new definitions against the controller's copy of the profiles.
+/// Workers resolve the same names against their own copies when they execute.
 #[derive(Debug, Clone)]
 pub struct Profiles {
     profiles: ProfilesConfig,
     defaults: RuntimeOptions,
-    worker: WorkerSettings,
 }
 
 impl Profiles {
-    pub fn new(profiles: ProfilesConfig, defaults: RuntimeOptions, worker: WorkerSettings) -> Self {
-        Self { profiles, defaults, worker }
+    pub fn new(profiles: ProfilesConfig, defaults: RuntimeOptions) -> Self {
+        Self { profiles, defaults }
     }
 
     pub fn from_config(config: &AppConfig) -> Self {
-        Self::new(config.profiles.clone(), config.pipeline_defaults.clone(), config.worker.clone())
+        Self::new(config.profiles.clone(), config.pipeline_defaults.clone())
     }
 
     pub fn define(&self, request: CreatePipeline) -> Result<PipelineDefinition, Vec<ConfigIssue>> {
@@ -87,10 +85,14 @@ impl Profiles {
             destination_namespace: request.destination_namespace,
             options: request.options.unwrap_or_else(|| self.defaults.clone()),
         };
-        let spec = self.build(&definition).map_err(|e| vec![ConfigIssue::new("<profiles>", e)])?;
+        let spec = self
+            .profiles
+            .build(&definition)
+            .map_err(|e| vec![ConfigIssue::new("<profiles>", e)])?;
         let prefix = format!("pipeline[{}].", definition.id);
-        Config { worker: self.worker.clone(), pipelines: vec![spec.clone()] }.validate().map_err(
-            |err| {
+        Config { worker: WorkerSettings::default(), pipelines: vec![spec.clone()] }
+            .validate()
+            .map_err(|err| {
                 err.issues
                     .into_iter()
                     .map(|i| {
@@ -98,8 +100,7 @@ impl Profiles {
                         ConfigIssue::new(api_path(path), i.message)
                     })
                     .collect::<Vec<_>>()
-            },
-        )?;
+            })?;
         let (source, state, destination) = scopes(&spec);
         definition.source_scope = source;
         definition.state_scope = state;
@@ -107,54 +108,10 @@ impl Profiles {
         Ok(definition)
     }
 
-    /// The executable spec for a stored definition; fails if a profile was
-    /// removed or now points somewhere other than the recorded scope.
+    /// The executable spec for a stored definition, resolved against the
+    /// controller's profiles; fails if a profile is missing or moved.
     pub fn spec_for(&self, definition: &PipelineDefinition) -> Result<PipelineSpec, String> {
-        let spec = self.build(definition)?;
-        let (source, state, destination) = scopes(&spec);
-        for (profile, recorded, current) in [
-            (&definition.source_profile, &definition.source_scope, source),
-            (&definition.state_profile, &definition.state_scope, state),
-            (&definition.destination_profile, &definition.destination_scope, destination),
-        ] {
-            if *recorded != current {
-                return Err(format!(
-                    "profile {profile:?} now resolves to {current} but the pipeline was created \
-                     against {recorded}; restore the profile or create a new pipeline"
-                ));
-            }
-        }
-        Ok(spec)
-    }
-
-    fn build(&self, d: &PipelineDefinition) -> Result<PipelineSpec, String> {
-        let missing = |kind: &str, name: &str| format!("{kind} profile {name:?} is not configured");
-        let source = self
-            .profiles
-            .source
-            .get(&d.source_profile)
-            .ok_or_else(|| missing("source", &d.source_profile))?;
-        let state = self
-            .profiles
-            .state
-            .get(&d.state_profile)
-            .ok_or_else(|| missing("state", &d.state_profile))?;
-        let destination = self
-            .profiles
-            .destination
-            .get(&d.destination_profile)
-            .ok_or_else(|| missing("destination", &d.destination_profile))?;
-        Ok(PipelineSpec {
-            id: d.id.clone(),
-            etl_pipeline_id: d.etl_pipeline_id.clone(),
-            publication: d.publication.clone(),
-            source: source.clone(),
-            state_store: state.clone(),
-            destination: DestinationConfig::Clickhouse(
-                destination.clickhouse(&d.destination_namespace),
-            ),
-            options: d.options.clone(),
-        })
+        self.profiles.spec_for(definition)
     }
 }
 
@@ -174,27 +131,10 @@ fn api_path(path: &str) -> String {
     path.to_owned()
 }
 
-/// Canonical (slot, ETL state, destination) scopes used for catalog uniqueness.
-/// They are administrative: two different host names for one server are not detected.
-fn scopes(spec: &PipelineSpec) -> (String, String, String) {
-    let DestinationConfig::Clickhouse(ch) = &spec.destination;
-    let destination = match url::Url::parse(&ch.url) {
-        Ok(url) => format!(
-            "{}://{}:{}",
-            url.scheme(),
-            url.host_str().unwrap_or_default().to_ascii_lowercase(),
-            url.port_or_known_default().unwrap_or_default()
-        ),
-        Err(_) => ch.url.clone(),
-    };
-    (spec.source.cluster_key(), spec.state_store.database_key(), destination)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::config::DestinationProfile;
-    use ro_common::{PostgresEndpoint, SecretRef};
+    use ro_common::{DestinationProfile, PostgresEndpoint, SecretRef};
 
     pub fn profiles() -> Profiles {
         let pg = |port, db: &str, user: &str, env: &str| PostgresEndpoint {
@@ -218,7 +158,7 @@ pub(crate) mod tests {
         );
         let defaults =
             RuntimeOptions { shutdown_drain_timeout_ms: Some(1_000), ..Default::default() };
-        Profiles::new(config, defaults, WorkerSettings::default())
+        Profiles::new(config, defaults)
     }
 
     pub fn request(id: &str) -> CreatePipeline {

@@ -1,4 +1,4 @@
-# Local development / integration-test infrastructure (Milestones 1 and 2).
+# Local development / integration-test infrastructure (Milestones 1-3).
 #
 # Every credential in this file is a throwaway development value; never reuse
 # them outside a local machine. Image versions are pinned to ones exercised by
@@ -76,6 +76,19 @@ services:
       interval: 2s
       timeout: 5s
       retries: 30
+
+  # Controllable proxy on the controller -> worker-a RPC path only (M3 partition
+  # test). ETL connections never pass through it. API on 127.0.0.1:8474.
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
+    ports:
+      - "127.0.0.1:8474:8474"
+      - "127.0.0.1:50071:50071"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./infra/toxiproxy:/config:ro
 
   clickhouse:
     image: clickhouse/clickhouse-server:26.4

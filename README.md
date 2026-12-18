@@ -4,7 +4,7 @@ A fault-tolerant control plane for PostgreSQL replication pipelines, built in
 Rust on top of [Supabase ETL](https://github.com/supabase/etl). This is an
 independent project, not Supabase's managed control plane.
 
-**Status: Milestone 2, the persistent control plane.**
+**Status: Milestone 3, the distributed execution boundary.**
 
 - **M1 (runtime).** A worker embeds Supabase ETL and supervises many
   independent PostgreSQL → ClickHouse pipelines, with local uniqueness,
@@ -12,37 +12,45 @@ independent project, not Supabase's managed control plane.
 - **M2 (control plane).** `ro-controller` adds a REST API and a PostgreSQL
   catalog of pipeline definitions and desired state. A reconciler converges
   the worker to that intent, even after restarts.
+- **M3 (distributed execution).** The controller and the workers are separate
+  processes linked by a versioned gRPC protocol. Pipelines are bound to workers
+  statically, and every process incarnation must be authorized. Commands are
+  idempotent and generation-ordered. A replaced worker is recovered only
+  through an explicit operator action.
 
-Healthy replication never depends on the controller or its database. M2 is
-single-instance: there are no remote workers, scheduler, fencing or HA (see
-[the roadmap](docs/milestone2.md#15-revised-roadmap-after-m2)).
+Healthy replication never depends on the controller, its database or the
+management network. There is no automatic placement, failover or fencing yet
+(see [the roadmap](docs/milestone3.md#16-roadmap-after-m3)).
 
 - [docs/architecture.md](docs/architecture.md): control plane, reconciliation, runtime, concurrency
 - [docs/guarantees.md](docs/guarantees.md): invariants with test evidence, crash windows, limitations
-- [docs/decisions.md](docs/decisions.md): design decisions (answers M2 §14 and M1 §7)
-- [docs/manual-testing-m2.md](docs/manual-testing-m2.md): step-by-step control-plane tests
+- [docs/protocol.md](docs/protocol.md): the worker gRPC protocol
+- [docs/decisions.md](docs/decisions.md): design decisions (answers M3 §15, M2 §14, M1 §7)
+- [docs/manual-testing-m3.md](docs/manual-testing-m3.md): step-by-step tests with two workers
 - [docs/manual-testing.md](docs/manual-testing.md): step-by-step worker (M1) tests
-- [docs/milestone1.md](docs/milestone1.md), [docs/milestone2.md](docs/milestone2.md): the specifications
+- [docs/milestone1.md](docs/milestone1.md), [docs/milestone2.md](docs/milestone2.md), [docs/milestone3.md](docs/milestone3.md): the specifications
 
 ## Repository layout
 
 ```text
 crates/common/        ro-common: ids, config + validation, lifecycle/status types, secret refs
 crates/replication/   ro-replication: ReplicationRuntime boundary, Supabase ETL adapter, fake runtime
-crates/worker/        ro-worker: PipelineManager + supervisor, console, `ro-worker` binary
+crates/protocol/      ro-protocol: gRPC contract (proto/worker/v1), domain types, client and server
+crates/worker/        ro-worker: PipelineManager + supervisor, agent (managed mode), `ro-worker` binary
   tests/lifecycle.rs        M1 UT-01..UT-15 (fake runtime, no infrastructure)
+  tests/agent.rs            M3 W01, W03..W15 (fake runtime)
   tests/etl_integration.rs  M1 IT-01..IT-09 (real databases; #[ignore])
 crates/store/         ro-store: orchestration schema + migrations, Catalog trait, PgStore, MemStore
   migrations/               versioned SQL (sqlx::migrate!)
-  tests/pg.rs               DB-01..DB-06 (orchestration-db; #[ignore])
-crates/controller/    ro-controller: API, reconciler, assess(), profiles, `ro-controller` binary
-  tests/reconcile.rs        M2 UT-01..UT-18 (fake runtime + in-memory store, no infrastructure)
-  tests/api_pg.rs           DB-07..DB-10 (orchestration-db + fake runtime; #[ignore])
-  tests/e2e.rs              M2 IT-01..IT-10 (real ETL through the REST API; #[ignore])
-config/               demo.toml (worker), controller.toml (control plane), local.env.example
-infra/                init SQL for the Compose services
-scripts/              setup / controller / cp (API client) / counts / add-rows / worker / demo / reset
-docker-compose.yml    source PostgreSQL, ETL-state PostgreSQL, orchestration PostgreSQL, ClickHouse
+  tests/pg.rs               DB-01..DB-07, M3 C01 (orchestration-db; #[ignore])
+crates/controller/    ro-controller: API, fleet (pollers), per-worker reconcilers, assess(), `ro-controller` binary
+  tests/distributed.rs      M3 C02..C20 + M2 regressions (in-process workers, no infrastructure)
+  tests/api_pg.rs           DB-08..DB-11 (orchestration-db + in-process workers; #[ignore])
+  tests/e2e.rs              M3 E01..E12 (real controller and worker processes, real ETL; #[ignore])
+config/               controller.toml (roster), worker-a.toml, worker-b.toml, demo.toml (M1), local.env.example
+infra/                init SQL for the Compose services, Toxiproxy config
+scripts/              setup / agent / controller / cp (API client) / partition / counts / add-rows / worker / demo / reset
+docker-compose.yml    source, ETL-state and orchestration PostgreSQL, ClickHouse, Toxiproxy
 ```
 
 ## Versions (tested)
@@ -53,6 +61,8 @@ docker-compose.yml    source PostgreSQL, ETL-state PostgreSQL, orchestration Pos
 | Rust | 1.100.1 tested; MSRV 1.95 (inherited from ETL) |
 | PostgreSQL (source, ETL state, orchestration) | `postgres:18.1` (ETL supports 14-19) |
 | Axum / SQLx | 0.8.9 / 0.9.1 (SQLx shares ETL's patched driver) |
+| Tonic / Prost | 0.14.9 / 0.14.6; protos compiled with `protox` (no `protoc` needed) |
+| Toxiproxy | `ghcr.io/shopify/toxiproxy:2.12.0` (manual partition test only) |
 | ClickHouse | `clickhouse/clickhouse-server:26.4` (ReplacingMergeTree needs ≥ 23.5) |
 | Docker / Compose | Docker 29.10, Compose v5.8 |
 | Host | macOS (Apple Silicon); Linux is expected to work but was not exercised |
@@ -61,42 +71,48 @@ The workspace repeats ETL's `[patch.crates-io]` entries for `sqlx-core` and
 `sqlx-postgres`: Cargo only applies patches from the root workspace, so every
 downstream workspace has to repeat them.
 
-## Quick start: control plane (M2)
+## Quick start: controller + two workers (M3)
 
 ```sh
 # 1. Infrastructure, credentials, source helpers (wipes local volumes)
 ./scripts/setup.sh
 
-# 2. Run the controller: API on 127.0.0.1:8080, logs in /tmp/ro-controller.log
-./scripts/controller.sh
-#    (equivalent: set -a; source config/local.env.example; set +a
-#                 cargo run -p ro-controller -- run --config config/controller.toml)
+# 2. Three terminals: two workers and the controller
+./scripts/agent.sh a          # worker-a, gRPC 127.0.0.1:50061 (reached via Toxiproxy :50071)
+./scripts/agent.sh b          # worker-b, gRPC 127.0.0.1:50062
+./scripts/controller.sh       # REST API on 127.0.0.1:8080
 ```
 
-In a second terminal, create a pipeline, start it, and watch it converge:
+In a fourth terminal:
 
 ```sh
-BASE=http://127.0.0.1:8080
-curl -s -X POST $BASE/v1/pipelines -H 'Content-Type: application/json' -d '{
-  "id": "orders", "etl_identity": "cp_orders", "source_profile": "source-local",
-  "publication": "orders_pub", "destination_profile": "clickhouse-local",
-  "destination_namespace": "cp_orders", "state_profile": "etl-state-local" }'
-#  201, desired_state "stopped", generation 1
-
-curl -s -X POST $BASE/v1/pipelines/orders/start
-#  202 {"id":"orders","desired_state":"running","generation":2,"changed":true}
-
+./scripts/cp.sh create orders
+./scripts/cp.sh assign orders worker-a     # PUT /v1/pipelines/orders/assignment
+./scripts/cp.sh start orders               # 202, generation 2
 ./scripts/cp.sh status
-#  orders  desired=running observed=running condition=converged reason=running generation=2 run=<incarnation>-1
+#  orders  worker=worker-a desired=running observed=running condition=converged reason=running gen=2 run=<incarnation>-1
+./scripts/cp.sh workers
 ./scripts/counts.sh cp
 ```
 
-Then try a restart (Ctrl-C and run `./scripts/controller.sh` again: running
-pipelines resume and stopped ones stay stopped). Also try an outage of the
-orchestration store (`docker compose stop orchestration-db`: replication
-continues, the API returns 503, and everything recovers after `docker compose
-start orchestration-db`). The full walkthrough, including terminal failure and
-retry, is in [docs/manual-testing-m2.md](docs/manual-testing-m2.md).
+The full walkthrough is in [docs/manual-testing-m3.md](docs/manual-testing-m3.md):
+three pipelines on two workers, a controller restart, a management partition
+of worker-a (`./scripts/partition.sh off|on`), an orchestration database outage,
+and killing and recovering a worker.
+
+Results of those manual fault tests on the reference machine:
+
+- **Controller killed, then restarted.** The workers kept replicating, and the run ids were unchanged.
+- **worker-a partitioned.**
+  - worker-a was `unreachable` within a few seconds, and its pipelines showed `unknown`.
+  - Rows kept arriving in ClickHouse, and worker-b stayed manageable.
+  - A stop committed during the partition was delivered about 2 s after healing.
+- **worker-a killed with SIGKILL, then restarted.**
+  - The new process was `recovery_required` and started nothing.
+  - After `recover`, `orders` resumed on the new incarnation without a new initial copy.
+- **Shutdown.**
+  - A controller SIGTERM did not touch the workers.
+  - A worker SIGTERM printed `clean=true`.
 
 ### API
 
@@ -108,6 +124,9 @@ retry, is in [docs/manual-testing-m2.md](docs/manual-testing-m2.md).
 | POST | `/v1/pipelines/{id}/start` | 202 changed, 200 already desired | does not wait for replication |
 | POST | `/v1/pipelines/{id}/stop` | 202 changed, 200 already desired | does not wait for termination |
 | POST | `/v1/pipelines/{id}/retry` | 202 | body `{"expected_generation": N}`; 409 `retry_rejected` unless that generation is blocked, its run is gone and cleanup is confirmed |
+| PUT | `/v1/pipelines/{id}/assignment` | 200 | body `{"worker_id"}`; only while stopped and unbound; replay is a no-op; 409 `assignment_rejected`, 404 `worker_not_found` |
+| GET | `/v1/workers`, `/v1/workers/{id}` | 200 | status, authorized and observed incarnation, capacity, freshness, bound pipelines |
+| POST | `/v1/workers/{id}/recover` | 200 | body `{expected_incarnation, replacement_incarnation, previous_process_terminated: true, reason, acknowledge_uncertainty?}`; 409 `recovery_rejected` |
 | GET | `/healthz` | 200 | liveness |
 | GET | `/readyz` | 200 / 503 | store reachable, reconciler running, accepting requests |
 
@@ -117,8 +136,12 @@ writes, re-read before retrying) and `shutting_down`, 500 `internal`.
 Responses never contain hosts or credentials: requests name **profiles** from
 `config/controller.toml`.
 
-Conditions: `converged`, `pending`, `waiting_for_capacity`, `blocked`,
-`unknown`. The `reason` field gives the cause, for example
+Conditions: `converged`, `pending`, `waiting_for_capacity`,
+`waiting_for_assignment`, `blocked`, `unknown`. A pipeline view also shows
+`assignment`, `observation_fresh`, `observed_incarnation`, `last_observed_at`,
+the worker's `watermark` and the last `dispatch`. The `run` field is shown only
+when the observation is fresh; otherwise the last one seen is in
+`last_known_run`. The `reason` field gives the cause, for example
 `terminal_failure`, `cleanup_unconfirmed` or `previous_run_stopping`.
 `etl_identity` follows ETL's slot naming rule: `[a-z0-9_]`, at most 28
 characters. The destination namespace (ClickHouse database) must already exist.
@@ -141,8 +164,18 @@ usage/config/startup error, 130 forced by a second signal.
 | `controller.action_concurrency` | 4 | pipelines worked on in parallel within one pass |
 | `controller.backoff_initial_ms` / `backoff_max_ms` | 500 / 15000 | doubling backoff while the store is unreachable |
 | `controller.startup_timeout_ms` | 60000 | how long startup waits for the store and migrations |
+| `controller.poll_interval_ms` / `rpc_timeout_ms` | 2000 / 2000 | observation cadence and per-RPC deadline; stale after 3 x poll + 2 x RPC |
+| `controller.unreachable_after` | 3 | consecutive failed polls before `unreachable` (`suspect` before that) |
+| `controller.rpc_concurrency_per_worker` | 4 | in-flight RPCs per worker |
+| `controller.poll_backoff_initial_ms` / `poll_backoff_max_ms` | 250 / 10000 | poll retry backoff while a worker fails |
 | `store.connect_timeout_ms` / `statement_timeout_ms` | 3000 / 3000 | bound every store call; an operation is capped at their sum + 0.5 s |
-| `worker.*`, `pipeline_defaults` | as for M1 | capacity, grace/abort budgets, and options for pipelines created without `options` |
+| `[[workers]]` | none | the roster: `id` and `endpoint` (`http://host:port`); ids and endpoints must be unique |
+| `pipeline_defaults` | as for M1 | options for pipelines created without `options` |
+
+A managed worker (`ro-worker serve --config config/worker-a.toml`) has
+`[agent]` (`id`, `listen`, `max_pipelines`), `[worker]` (capacity, shutdown
+budgets) and the same profile names as the controller. Only workers resolve
+profile secrets; the controller needs only its store password.
 
 Profiles: `[profiles.source.<name>]`, `[profiles.state.<name>]` (PostgreSQL
 endpoints) and `[profiles.destination.<name>]` (`type = "clickhouse"`, `url`,
@@ -223,19 +256,19 @@ credentials embedded in URLs, and invalid capacity or shutdown settings.
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                     # unit, lifecycle and reconciliation tests; no infrastructure
+cargo test --workspace                     # unit, agent (W*), distributed (C02..C20) tests; no infrastructure
 
 # Database-backed suites, excluded from the default run:
 docker compose up -d --wait
 cargo test -p ro-worker --test etl_integration -- --ignored                 # M1 IT-01..IT-09
-cargo test -p ro-store --test pg -- --ignored                               # DB-01..DB-06
-cargo test -p ro-controller --test api_pg -- --ignored                      # DB-07..DB-10
-cargo test -p ro-controller --test e2e -- --ignored --test-threads=3        # M2 IT-01..IT-10
+cargo test -p ro-store --test pg -- --ignored                               # DB-01..DB-07, C01
+cargo test -p ro-controller --test api_pg -- --ignored                      # DB-08..DB-11
+cargo test -p ro-controller --test e2e -- --ignored --test-threads=2        # M3 E01..E12
 ```
 
-The M2 tests create one throwaway orchestration database per test on
+The controller and store tests create one throwaway orchestration database per test on
 `orchestration-db` (port 5442) and drop it at the end. The store-outage tests
-(DB-08, IT-08) cut connections through an in-test TCP proxy instead of
+(DB-09, E08) cut connections through an in-test TCP proxy instead of
 stopping the container, so suites can run in parallel. A test that fails part
 way can leave its fixtures behind; `./scripts/reset.sh` clears everything.
 
@@ -248,13 +281,13 @@ the `RO_*_PASSWORD` variables.
 
 Results on the reference machine (observations, not performance claims):
 
-- `cargo test --workspace` passes 55 tests and ignores 29.
-- The M2 reconciliation suite (18 tests) takes about 0.3 s and passed 15
-  consecutive runs.
-- DB-01..06 pass in about 1-2 s, and DB-07..10 in about 2.5 s.
-- The M2 end-to-end suite passes 10 of 10 in about 11-13 s and passed 5
-  consecutive runs.
-- The M1 integration suite still passes 9 of 9 in about 6 s.
+- `cargo test --workspace` passes 79 tests and ignores 29.
+- The distributed suite (23 tests) takes about 0.4 s. The agent suite (14 tests) takes about 0.1 s.
+- The store suite passes 8 of 8 in about 2 s, and api_pg passes 4 of 4 in about 1.6 s.
+- The M3 end-to-end suite passes 8 of 8 tests, covering E01-E12, in about 36 s.
+  - It spawns real `ro-worker serve` and `ro-controller` processes.
+  - It cuts links with an in-test TCP proxy.
+- The M1 integration suite still passes 9 of 9 in about 7 s.
 
 ## Resetting
 
@@ -269,10 +302,14 @@ keeps volumes, slots and ETL state, so the next start resumes.
 
 Full list in [docs/guarantees.md](docs/guarantees.md#known-limitations).
 
-- M2 is single-instance. Run one `ro-controller`, and do not run an M1
-  `ro-worker` with the same ETL identities. Confirm the old process exited
-  before starting a new one.
-- The API has no authentication or TLS and is meant for loopback only.
+- **Single controller, static bindings.**
+  - Run one `ro-controller`.
+  - A pipeline is bound once, while stopped, and never moved automatically.
+  - Do not run an M1 `ro-worker run` with the same ETL identities.
+- **No fencing.**
+  - Recovery trusts the operator's statement that the old process is gone.
+  - Every worker restart, graceful or not, needs a `recover` call.
+- The REST API and the worker gRPC endpoints have no authentication or TLS. Keep them on loopback or a private network.
 - If the process dies before a terminal failure is durably recorded, the next
   process tries that pipeline once more (documented crash window).
 - `Running` means ETL started. It does not mean the destination is caught up.

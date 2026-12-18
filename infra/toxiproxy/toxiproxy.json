@@ -1,0 +1,8 @@
+[
+  {
+    "name": "worker-a-rpc",
+    "listen": "0.0.0.0:50071",
+    "upstream": "host.docker.internal:50061",
+    "enabled": true
+  }
+]

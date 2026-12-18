@@ -1,9 +1,46 @@
-# Architecture (Milestones 1 and 2)
+# Architecture (Milestones 1-3)
 
 This document describes what is implemented now. It will change as later
 milestones land. The first part covers the M2 control plane; the rest
 describes the M1 worker runtime it drives, which is unchanged apart from the
 small additions listed under "Runtime boundary".
+
+## Distributed execution (Milestone 3)
+
+```text
+             REST (loopback)
+ operator ───────────────► ro-controller ─────────► orchestration PostgreSQL
+                            │  per worker:          (catalog, bindings, dispatches,
+                            │  poller + reconciler   authorized incarnations)
+                gRPC (poll + commands)
+             ┌──────────────┴──────────────┐
+             ▼                             ▼
+     ro-worker serve (worker-a)     ro-worker serve (worker-b)
+     Agent ─► PipelineManager       Agent ─► PipelineManager
+             │  Supabase ETL                │  Supabase ETL
+             ▼                              ▼
+   source PostgreSQL ──► ClickHouse   (ETL state in its own PostgreSQL)
+```
+
+- **Separate processes.** The controller never runs ETL, and it has no source or destination credentials.
+- **Protocol.** `replication.worker.v1` (see [protocol.md](protocol.md)): `DescribeWorker`, `ListExecutions` and `ApplyIntent`.
+- **Polling.** Each worker has one poller that sends describe, then inventory, every `poll_interval_ms`.
+  - The first contact with an empty worker authorizes its incarnation.
+  - Any other incarnation is `RecoveryRequired`.
+- **Reconciliation.** Each worker has one reconciler. A pass reads the catalog, keeps the pipelines bound to that worker, and runs the M2 `assess()` against the latest trusted inventory.
+  - Stops and failure markers go first, concurrently.
+  - Starts follow, oldest intent first.
+- **Dispatch.** The controller first writes a dispatch row with a conditional upsert. The row is written only if the generation, desired state, assignment and authorized incarnation are still current. Only then does it send the RPC with a deadline.
+  - A lost reply is never resent until a newer inventory has been read.
+- **Worker agent.** A per-pipeline watermark records the generation, intent and admitted run, and is checked and advanced under one lock.
+  - Starts go through the M1 `PipelineManager`, so capacity, supervision and cleanup semantics are unchanged.
+- **Catalog additions** (migration `0002`):
+  - `pipelines`: `worker_id`, `assignment_id` and `assigned_at`, immutable once set.
+  - New table `workers`: authorized and previous incarnation, plus the recovery reason.
+  - New table `dispatches`: the last command per pipeline.
+- **Shutdown.**
+  - A controller shutdown never contacts the workers.
+  - A worker shutdown (SIGTERM) first refuses new starts, then stops its own executions as in M1.
 
 ## Control plane (Milestone 2)
 

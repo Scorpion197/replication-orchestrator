@@ -1,7 +1,8 @@
 use std::{fmt, future::Future};
 
 use chrono::{DateTime, Utc};
-use ro_common::{EtlPipelineId, PipelineId, RuntimeOptions};
+pub use ro_common::PipelineDefinition;
+use ro_common::PipelineId;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "mem")]
@@ -25,7 +26,7 @@ impl DesiredState {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "running" => Some(Self::Running),
             "stopped" => Some(Self::Stopped),
@@ -40,23 +41,6 @@ impl fmt::Display for DesiredState {
     }
 }
 
-/// Immutable replication identity of a pipeline. Scopes are the canonical
-/// locations the named profiles resolved to when the pipeline was created.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PipelineDefinition {
-    pub id: PipelineId,
-    pub etl_pipeline_id: EtlPipelineId,
-    pub publication: String,
-    pub source_profile: String,
-    pub source_scope: String,
-    pub state_profile: String,
-    pub state_scope: String,
-    pub destination_profile: String,
-    pub destination_scope: String,
-    pub destination_namespace: String,
-    pub options: RuntimeOptions,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailureMarker {
     pub generation: u64,
@@ -67,14 +51,56 @@ pub struct FailureMarker {
     pub at: DateTime<Utc>,
 }
 
+/// Static binding of a pipeline to one configured worker. Immutable once set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assignment {
+    pub worker_id: String,
+    /// Correlates commands with this binding; not a fencing token.
+    pub assignment_id: String,
+    pub assigned_at: DateTime<Utc>,
+}
+
+/// The latest command that may have been sent for a pipeline. Recorded before
+/// sending: it proves a command may have escaped, not that it arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dispatch {
+    pub worker_id: String,
+    pub incarnation: String,
+    pub generation: u64,
+    pub intent: DesiredState,
+    pub command_id: String,
+    pub dispatched_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineRecord {
     pub definition: PipelineDefinition,
     pub desired: DesiredState,
     pub generation: u64,
     pub failure: Option<FailureMarker>,
+    pub assignment: Option<Assignment>,
+    pub dispatch: Option<Dispatch>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// The worker process identity authorized to receive commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerRecord {
+    pub id: String,
+    pub authorized_incarnation: String,
+    pub authorized_at: DateTime<Utc>,
+    pub previous_incarnation: Option<String>,
+    pub recovery_reason: Option<String>,
+    pub recovered_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recovery {
+    pub worker_id: String,
+    pub expected_incarnation: String,
+    pub replacement_incarnation: String,
+    pub reason: String,
 }
 
 impl PipelineRecord {
@@ -145,6 +171,43 @@ impl fmt::Display for RetryRejection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignRejection {
+    AssignedElsewhere { worker_id: String },
+    NotStopped,
+}
+
+impl fmt::Display for AssignRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AssignedElsewhere { worker_id } => write!(
+                f,
+                "the pipeline is already bound to worker {worker_id}; bindings are immutable"
+            ),
+            Self::NotStopped => f.write_str(
+                "only a pipeline with desired state stopped can be bound; stop it first",
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryRejection {
+    NeverAuthorized,
+    StaleExpected { current: String },
+}
+
+impl fmt::Display for RecoveryRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NeverAuthorized => f.write_str("the worker has no authorized incarnation yet"),
+            Self::StaleExpected { current } => {
+                write!(f, "expected incarnation is stale; the authorized incarnation is {current}")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
     #[error("pipeline {0} not found")]
@@ -153,6 +216,10 @@ pub enum StoreError {
     Conflict(IdentityConflict),
     #[error("retry rejected: {0}")]
     RetryRejected(RetryRejection),
+    #[error("assignment rejected: {0}")]
+    AssignRejected(AssignRejection),
+    #[error("recovery rejected: {0}")]
+    RecoveryRejected(RecoveryRejection),
     #[error("orchestration store unavailable: {0}")]
     Unavailable(String),
     #[error("orchestration store error: {0}")]
@@ -196,6 +263,42 @@ pub trait Catalog: Clone + Send + Sync + fmt::Debug + 'static {
         id: &PipelineId,
         marker: &FailureMarker,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Binds a stopped, unbound pipeline to a worker. Replaying the same
+    /// binding is a no-op; any other change is rejected.
+    fn assign(
+        &self,
+        id: &PipelineId,
+        worker_id: &str,
+        assignment_id: &str,
+    ) -> impl Future<Output = Result<IntentChange, StoreError>> + Send;
+
+    /// Records the command about to be sent. Conditional on it still matching
+    /// the current intent, binding and authorized incarnation; `false` means
+    /// stale and nothing may be sent.
+    fn record_dispatch(
+        &self,
+        id: &PipelineId,
+        assignment_id: &str,
+        dispatch: &Dispatch,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    fn workers(&self) -> impl Future<Output = Result<Vec<WorkerRecord>, StoreError>> + Send;
+
+    /// First authorization only: returns the existing record unchanged if
+    /// the worker was already authorized.
+    fn authorize_worker(
+        &self,
+        worker_id: &str,
+        incarnation: &str,
+    ) -> impl Future<Output = Result<WorkerRecord, StoreError>> + Send;
+
+    /// Replaces the authorized incarnation if it is still the expected one.
+    /// Returns whether it changed; an identical replay is a no-op.
+    fn recover_worker(
+        &self,
+        recovery: &Recovery,
+    ) -> impl Future<Output = Result<(WorkerRecord, bool), StoreError>> + Send;
 
     fn ping(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
 }

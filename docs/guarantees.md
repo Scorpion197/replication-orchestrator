@@ -1,4 +1,4 @@
-# Guarantees and limitations (Milestones 1 and 2)
+# Guarantees and limitations (Milestones 1-3)
 
 This lists what the worker and the control plane guarantee, how each
 guarantee is tested, and what is explicitly not guaranteed. A claim belongs
@@ -8,6 +8,41 @@ Test ids: `UT-*` (M2) are in `crates/controller/tests/reconcile.rs`, `DB-01..06`
 in `crates/store/tests/pg.rs`, `DB-07..10` in
 `crates/controller/tests/api_pg.rs`, and `IT-*` (M2) in
 `crates/controller/tests/e2e.rs`. M1 ids refer to `crates/worker/tests`.
+
+## Distributed execution (M3)
+
+Test ids:
+- `W*`: `crates/worker/tests/agent.rs`. W02 is in `crates/protocol/src/server.rs`.
+- `C*`: `crates/controller/tests/distributed.rs`. C01 is in `crates/store/tests/pg.rs`.
+- `E*`: `crates/controller/tests/e2e.rs`, with real controller and worker processes.
+
+### Guaranteed (and tested)
+
+| Invariant | Evidence |
+| --- | --- |
+| A command for another worker id or incarnation changes nothing | W01, W15, C17 |
+| Replaying a command never admits a second run of the same generation | W04, W05, W06, C06 |
+| A stale generation never overrides a newer one, in either direction | W08, W09, C09 |
+| A stop for a pipeline the worker never saw is a barrier against delayed older starts | W08, C08 |
+| No new run starts until the previous run's cleanup is confirmed | W10 |
+| Worker capacity holds under concurrent commands | W11 |
+| A dispatch is durable, and conditional on the current intent, binding and authorization, before it is sent | C06, C12, DB07 |
+| A failed poll makes status `unknown` at once; nothing is dispatched on stale data | C10, C20, E06 |
+| One slow or unreachable worker does not delay the others | C11, E06 |
+| A new incarnation is never trusted automatically; recovery is explicit, atomic and idempotent | C15, C16, C17, E09, E10 |
+| A durable terminal failure stays blocked across controller restarts and worker replacement | C13, C18, E11 |
+| A controller restart reuses live runs (same run ids) | C14, E05 |
+| Controller, store or network outages never stop healthy replication | E05, E06, E08, E12 |
+| An M2 catalog upgrades in place without gaining bindings | C01 |
+
+### Not guaranteed
+
+- **No fencing.** A recovered worker can run a pipeline while an old process the operator wrongly declared dead is still running. PostgreSQL's single active slot connection is the only backstop.
+- **No automatic failover or rebinding.** A dead worker's pipelines wait for the operator.
+- **"Stopped" while unreachable means "intent recorded".** It is not a confirmed stop.
+- **Recovery after a controller restart is `unknown`.** The controller cannot report the old incarnation's last state, so the operator must acknowledge that uncertainty.
+- **Every worker restart needs recovery,** including a graceful one, because the incarnation changes.
+- **No authentication or TLS** on gRPC or REST. Keep both on loopback or a private network.
 
 ## Control-plane invariants (M2)
 

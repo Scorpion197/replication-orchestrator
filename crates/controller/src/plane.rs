@@ -1,33 +1,33 @@
 use std::{net::SocketAddr, sync::Arc, sync::atomic::Ordering};
 
+use ro_protocol::WorkerApi;
 use ro_store::Catalog;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{info, warn};
 
-use crate::{api, config::ControllerSettings, reconciler, runtime::Runtime, service::Controller};
+use crate::{api, fleet, reconciler, service::Controller};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PlaneOptions {
     /// `None` runs without an HTTP server.
     pub listen: Option<SocketAddr>,
+    /// Runs the per-worker pollers and reconcilers.
     pub reconcile: bool,
 }
 
-/// The management components (HTTP API and reconciler). They can be stopped
-/// and recreated while the worker runtime, which they do not own, keeps running.
+/// The management components: HTTP API, worker pollers and reconcilers.
+/// Stopping them leaves every worker and its executions untouched.
 #[derive(Debug)]
-pub struct ControlPlane<S, RT> {
-    controller: Arc<Controller<S, RT>>,
+pub struct ControlPlane<S, W> {
+    controller: Arc<Controller<S, W>>,
     cancel: CancellationToken,
     tasks: TaskTracker,
     addr: Option<SocketAddr>,
-    settings: ControllerSettings,
 }
 
-impl<S: Catalog, RT: Runtime> ControlPlane<S, RT> {
+impl<S: Catalog, W: WorkerApi> ControlPlane<S, W> {
     pub async fn start(
-        controller: Arc<Controller<S, RT>>,
-        settings: ControllerSettings,
+        controller: Arc<Controller<S, W>>,
         options: PlaneOptions,
     ) -> std::io::Result<Self> {
         let cancel = CancellationToken::new();
@@ -52,29 +52,44 @@ impl<S: Catalog, RT: Runtime> ControlPlane<S, RT> {
             });
         }
         if options.reconcile {
-            tasks.spawn(reconciler::run(Arc::clone(&controller), settings.clone(), cancel.clone()));
+            for slot in controller.fleet.slots() {
+                tasks.spawn(fleet::run_poller(
+                    Arc::clone(slot),
+                    controller.store.clone(),
+                    controller.settings.clone(),
+                    cancel.clone(),
+                ));
+                tasks.spawn(reconciler::run(
+                    Arc::clone(&controller),
+                    Arc::clone(slot),
+                    cancel.clone(),
+                ));
+            }
+            controller.health.reconciler_running.store(true, Ordering::SeqCst);
         }
         tasks.close();
-        Ok(Self { controller, cancel, tasks, addr, settings })
+        Ok(Self { controller, cancel, tasks, addr })
     }
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.addr
     }
 
-    pub fn controller(&self) -> &Arc<Controller<S, RT>> {
+    pub fn controller(&self) -> &Arc<Controller<S, W>> {
         &self.controller
     }
 
-    /// Stops accepting requests and reconciliation actions. Does not touch
-    /// running executions or persisted intent.
+    /// Stops accepting requests, polling and dispatching. In-flight RPCs are
+    /// abandoned; their dispatch records remain and are recovered by observation.
     pub async fn stop(self) -> bool {
-        self.controller.health.accepting.store(false, Ordering::SeqCst);
+        let health = &self.controller.health;
+        health.accepting.store(false, Ordering::SeqCst);
+        health.reconciler_running.store(false, Ordering::SeqCst);
         self.cancel.cancel();
-        let timeout = self.settings.component_stop_timeout();
+        let timeout = self.controller.settings.component_stop_timeout();
         let stopped = tokio::time::timeout(timeout, self.tasks.wait()).await.is_ok();
         if stopped {
-            info!("management components stopped");
+            info!("management components stopped; workers were not contacted");
         } else {
             warn!(
                 timeout_ms = timeout.as_millis() as u64,

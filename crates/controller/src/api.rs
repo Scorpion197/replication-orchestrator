@@ -5,9 +5,10 @@ use axum::{
     extract::{Path, State, rejection::JsonRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use ro_common::{ConfigIssue, PipelineId};
+use ro_protocol::WorkerApi;
 use ro_store::{Catalog, DesiredState, IdentityConflict, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -15,21 +16,24 @@ use tracing::error;
 
 use crate::{
     profiles::CreatePipeline,
-    runtime::{Runtime, RuntimeError},
-    service::{Controller, ServiceError},
+    service::{Controller, RecoverRequest, ServiceError},
 };
 
-type Ctl<S, RT> = State<Arc<Controller<S, RT>>>;
+type Ctl<S, W> = State<Arc<Controller<S, W>>>;
 
-pub fn router<S: Catalog, RT: Runtime>(controller: Arc<Controller<S, RT>>) -> Router {
+pub fn router<S: Catalog, W: WorkerApi>(controller: Arc<Controller<S, W>>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { Json(json!({ "status": "ok" })) }))
-        .route("/readyz", get(readyz::<S, RT>))
-        .route("/v1/pipelines", get(list::<S, RT>).post(create::<S, RT>))
-        .route("/v1/pipelines/{id}", get(get_one::<S, RT>))
-        .route("/v1/pipelines/{id}/start", post(start::<S, RT>))
-        .route("/v1/pipelines/{id}/stop", post(stop::<S, RT>))
-        .route("/v1/pipelines/{id}/retry", post(retry::<S, RT>))
+        .route("/readyz", get(readyz::<S, W>))
+        .route("/v1/pipelines", get(list::<S, W>).post(create::<S, W>))
+        .route("/v1/pipelines/{id}", get(get_one::<S, W>))
+        .route("/v1/pipelines/{id}/start", post(start::<S, W>))
+        .route("/v1/pipelines/{id}/stop", post(stop::<S, W>))
+        .route("/v1/pipelines/{id}/retry", post(retry::<S, W>))
+        .route("/v1/pipelines/{id}/assignment", put(assign::<S, W>))
+        .route("/v1/workers", get(workers::<S, W>))
+        .route("/v1/workers/{id}", get(worker::<S, W>))
+        .route("/v1/workers/{id}/recover", post(recover::<S, W>))
         .fallback(|| async {
             ApiError::new(StatusCode::NOT_FOUND, "route_not_found", "no such route")
         })
@@ -101,11 +105,23 @@ impl From<ServiceError> for ApiError {
                 "orchestration store unavailable; the request was not acknowledged. A write's \
                  outcome may be unknown: read the pipeline before retrying",
             ),
-            ServiceError::Runtime(RuntimeError::Unavailable(_)) => Self::new(
-                S::SERVICE_UNAVAILABLE,
-                "runtime_unavailable",
-                "worker runtime observation unavailable",
+            ServiceError::Store(StoreError::AssignRejected(reason)) => {
+                Self::new(S::CONFLICT, "assignment_rejected", reason.to_string())
+            }
+            ServiceError::Store(StoreError::RecoveryRejected(reason)) => {
+                Self::new(S::CONFLICT, "recovery_rejected", reason.to_string())
+            }
+            ServiceError::RecoveryPrecondition(reason) => {
+                Self::new(S::CONFLICT, "recovery_rejected", reason)
+            }
+            ServiceError::UnknownWorker(id) => Self::new(
+                S::NOT_FOUND,
+                "worker_not_found",
+                format!("worker {id} is not in the roster"),
             ),
+            ServiceError::WorkerUnavailable(reason) => {
+                Self::new(S::SERVICE_UNAVAILABLE, "worker_unavailable", reason)
+            }
             ServiceError::ShuttingDown => Self::new(
                 S::SERVICE_UNAVAILABLE,
                 "shutting_down",
@@ -148,27 +164,27 @@ fn strip_quoted(text: &str) -> String {
     out
 }
 
-async fn readyz<S: Catalog, RT: Runtime>(State(c): Ctl<S, RT>) -> Response {
+async fn readyz<S: Catalog, W: WorkerApi>(State(c): Ctl<S, W>) -> Response {
     let (ready, body) = c.ready().await;
     let status = if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
     (status, Json(body)).into_response()
 }
 
-async fn list<S: Catalog, RT: Runtime>(State(c): Ctl<S, RT>) -> Result<Response, ApiError> {
+async fn list<S: Catalog, W: WorkerApi>(State(c): Ctl<S, W>) -> Result<Response, ApiError> {
     let pipelines = c.list().await?;
     Ok(Json(json!({ "pipelines": pipelines })).into_response())
 }
 
-async fn get_one<S: Catalog, RT: Runtime>(
-    State(c): Ctl<S, RT>,
+async fn get_one<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
     Ok(Json(c.get(&id).await?).into_response())
 }
 
-async fn create<S: Catalog, RT: Runtime>(
-    State(c): Ctl<S, RT>,
+async fn create<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
     body: Result<Json<CreatePipeline>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = body.map_err(|r| bad_json(&r))?;
@@ -177,8 +193,8 @@ async fn create<S: Catalog, RT: Runtime>(
     Ok((status, Json(view)).into_response())
 }
 
-async fn intent<S: Catalog, RT: Runtime>(
-    c: &Controller<S, RT>,
+async fn intent<S: Catalog, W: WorkerApi>(
+    c: &Controller<S, W>,
     id: &str,
     desired: DesiredState,
 ) -> Result<Response, ApiError> {
@@ -188,15 +204,15 @@ async fn intent<S: Catalog, RT: Runtime>(
     Ok((status, Json(view)).into_response())
 }
 
-async fn start<S: Catalog, RT: Runtime>(
-    State(c): Ctl<S, RT>,
+async fn start<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     intent(&c, &id, DesiredState::Running).await
 }
 
-async fn stop<S: Catalog, RT: Runtime>(
-    State(c): Ctl<S, RT>,
+async fn stop<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     intent(&c, &id, DesiredState::Stopped).await
@@ -208,8 +224,8 @@ struct RetryRequest {
     expected_generation: u64,
 }
 
-async fn retry<S: Catalog, RT: Runtime>(
-    State(c): Ctl<S, RT>,
+async fn retry<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
     Path(id): Path<String>,
     body: Result<Json<RetryRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
@@ -217,4 +233,41 @@ async fn retry<S: Catalog, RT: Runtime>(
     let Json(request) = body.map_err(|r| bad_json(&r))?;
     let view = c.retry(&id, request.expected_generation).await?;
     Ok((StatusCode::ACCEPTED, Json(view)).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssignRequest {
+    worker_id: String,
+}
+
+async fn assign<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    Path(id): Path<String>,
+    body: Result<Json<AssignRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let Json(request) = body.map_err(|r| bad_json(&r))?;
+    let view = c.assign(&id, &request.worker_id).await?;
+    Ok(Json(view).into_response())
+}
+
+async fn workers<S: Catalog, W: WorkerApi>(State(c): Ctl<S, W>) -> Response {
+    Json(json!({ "workers": c.workers().await })).into_response()
+}
+
+async fn worker<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    Ok(Json(c.worker(&id).await?).into_response())
+}
+
+async fn recover<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    Path(id): Path<String>,
+    body: Result<Json<RecoverRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(request) = body.map_err(|r| bad_json(&r))?;
+    Ok(Json(c.recover(&id, request).await?).into_response())
 }

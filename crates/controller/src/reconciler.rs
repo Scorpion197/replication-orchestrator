@@ -1,42 +1,42 @@
-use std::{sync::Arc, sync::atomic::Ordering, time::Duration};
+use std::{sync::Arc, time::Duration};
 
+use chrono::Utc;
 use futures_util::{StreamExt, stream};
-use ro_common::PipelineId;
-use ro_store::{Catalog, PipelineRecord, StoreError};
-use ro_worker::ManagerError;
+use ro_protocol::{ApplyOutcome, Intent, IntentCommand, WorkerApi};
+use ro_store::{Catalog, Dispatch, PipelineRecord, StoreError};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    assess::{Action, Assessment, Inputs, Observation, assess},
-    config::ControllerSettings,
-    runtime::{Runtime, RuntimeError},
-    service::Controller,
+    assess::Action,
+    fleet::{WorkerSlot, WorkerState},
+    service::{Controller, desired},
 };
 
 const MIN_PASS_GAP: Duration = Duration::from_millis(50);
 
-/// Periodically compares committed intent with the runtime. It never relies on
-/// notifications for correctness: every pass rereads the whole catalog.
-pub async fn run<S: Catalog, RT: Runtime>(
-    controller: Arc<Controller<S, RT>>,
-    settings: ControllerSettings,
+/// Reconciles the pipelines bound to one worker. Each worker has its own
+/// loop, so a slow or unreachable worker never delays the others. Every pass
+/// rereads the catalog: correctness never depends on notifications.
+pub async fn run<S: Catalog, W: WorkerApi>(
+    controller: Arc<Controller<S, W>>,
+    slot: Arc<WorkerSlot<W>>,
     cancel: CancellationToken,
 ) {
-    let health = Arc::clone(&controller.health);
-    health.reconciler_running.store(true, Ordering::SeqCst);
-    let mut changes = controller.runtime.changes();
+    let settings = controller.settings.clone();
+    let mut intents = controller.intents.subscribe();
     let mut failures: u32 = 0;
-    info!(interval_ms = settings.reconcile_interval_ms, "reconciler started");
+    info!(worker_id = %slot.id, interval_ms = settings.reconcile_interval_ms, "reconciler started");
     loop {
         if cancel.is_cancelled() {
             break;
         }
-        changes.borrow_and_update();
-        let wait = match pass(&controller, &settings, &cancel).await {
+        intents.borrow_and_update();
+        let wait = match pass(&controller, &slot, &cancel).await {
             Ok(()) => {
                 if failures > 0 {
-                    info!(after_failures = failures, "orchestration store reachable again");
+                    info!(worker_id = %slot.id, after_failures = failures,
+                        "orchestration store reachable again");
                 }
                 failures = 0;
                 settings.reconcile_interval()
@@ -44,8 +44,9 @@ pub async fn run<S: Catalog, RT: Runtime>(
             Err(err) => {
                 failures = failures.saturating_add(1);
                 let delay = settings.backoff(failures);
-                warn!(error = %err, failures, retry_in_ms = delay.as_millis() as u64,
-                    "reconciliation pass skipped; no actions taken from stale intent");
+                warn!(worker_id = %slot.id, error = %err, failures,
+                    retry_in_ms = delay.as_millis() as u64,
+                    "reconciliation pass skipped; nothing dispatched from stale intent");
                 delay
             }
         };
@@ -53,156 +54,162 @@ pub async fn run<S: Catalog, RT: Runtime>(
         tokio::select! {
             () = cancel.cancelled() => break,
             () = tokio::time::sleep(wait) => {}
-            () = controller.wake.notified(), if healthy => {}
-            _ = changes.changed(), if healthy => {}
+            () = slot.observed.notified(), if healthy => {}
+            _ = intents.changed(), if healthy => {}
         }
         tokio::select! {
             () = cancel.cancelled() => break,
             () = tokio::time::sleep(MIN_PASS_GAP) => {}
         }
     }
-    health.reconciler_running.store(false, Ordering::SeqCst);
-    info!("reconciler stopped");
+    info!(worker_id = %slot.id, "reconciler stopped");
 }
 
-/// One pass. Only a failure to read the catalog fails the pass.
-pub async fn pass<S: Catalog, RT: Runtime>(
-    controller: &Controller<S, RT>,
-    settings: &ControllerSettings,
+/// One pass for one worker. Only a failure to read the catalog fails it.
+pub async fn pass<S: Catalog, W: WorkerApi>(
+    controller: &Controller<S, W>,
+    slot: &WorkerSlot<W>,
     cancel: &CancellationToken,
 ) -> Result<(), StoreError> {
     let records = controller.store.list().await?;
-    let mut starts: Vec<PipelineRecord> = stream::iter(records)
-        .map(|record| async move {
-            let wants_start = reconcile_one(controller, &record).await;
-            wants_start.then_some(record)
+    let state = slot.state();
+    let mut planned = Vec::new();
+    for record in records {
+        if record.assignment.as_ref().is_none_or(|a| a.worker_id != slot.id) {
+            continue;
+        }
+        let assessment = controller.assess(&record, Some(&state));
+        debug!(pipeline_id = %record.id(), worker_id = %slot.id, reason = assessment.reason,
+            action = ?assessment.action, "assessed");
+        planned.push((record, assessment.action));
+    }
+    // Stops and failure records first, concurrently; then starts, oldest intent first.
+    let (mut starts, others): (Vec<_>, Vec<_>) = planned
+        .into_iter()
+        .filter(|(_, action)| *action != Action::None)
+        .partition(|(_, action)| *action == Action::Dispatch(Intent::Running));
+    stream::iter(others)
+        .for_each_concurrent(controller.settings.action_concurrency, |(record, action)| {
+            act(controller, slot, &state, record, action)
         })
-        .buffer_unordered(settings.action_concurrency)
-        .filter_map(|r| async move { r })
-        .collect()
         .await;
-    // Stops ran above; starts go oldest intent first so waiting pipelines are not starved.
-    starts.sort_by(|a, b| (a.updated_at, a.id()).cmp(&(b.updated_at, b.id())));
-    for record in starts {
+    starts.sort_by(|(a, _), (b, _)| (a.updated_at, a.id()).cmp(&(b.updated_at, b.id())));
+    for (record, action) in starts {
         if cancel.is_cancelled() {
             break;
         }
-        start(controller, record).await;
+        act(controller, slot, &state, record, action).await;
     }
     Ok(())
 }
 
-fn evaluate<S: Catalog, RT: Runtime>(
-    controller: &Controller<S, RT>,
-    record: &PipelineRecord,
-) -> (Assessment, Option<String>) {
-    let observed = controller.runtime.observe(record.id());
-    let observation = match &observed {
-        Err(_) => Observation::Unavailable,
-        Ok(None) => Observation::Absent,
-        Ok(Some(status)) => Observation::Present(status),
-    };
-    let definition_error = controller.profiles.spec_for(&record.definition).err();
-    let assessment = assess(
-        &Inputs {
-            record,
-            observation,
-            worker: controller.runtime.capacity().ok(),
-            definition_error: definition_error.as_deref(),
-        },
-        |r| controller.runtime.run_label(r),
-    );
-    (assessment, definition_error)
-}
-
-/// Applies non-start actions; returns whether the pipeline wants a start.
-async fn reconcile_one<S: Catalog, RT: Runtime>(
-    controller: &Controller<S, RT>,
-    record: &PipelineRecord,
-) -> bool {
+async fn act<S: Catalog, W: WorkerApi>(
+    controller: &Controller<S, W>,
+    slot: &WorkerSlot<W>,
+    state: &WorkerState,
+    record: PipelineRecord,
+    action: Action,
+) {
     let id = record.id();
-    let generation = record.generation;
-    let (assessment, _) = evaluate(controller, record);
-    match assessment.action {
-        Action::None => {
-            debug!(pipeline_id = %id, generation, reason = assessment.reason, "no action");
-            false
-        }
-        Action::Start => true,
-        Action::Adopt(run_id) => {
-            match controller.runtime.adopt(id, run_id, generation) {
-                Ok(true) => {
-                    info!(pipeline_id = %id, generation, run_id = %controller.runtime.run_label(run_id),
-                    "live execution adopted for current intent")
-                }
-                Ok(false) => debug!(pipeline_id = %id, "execution changed before adoption"),
-                Err(err) => warn!(pipeline_id = %id, error = %err, "adoption failed"),
-            }
-            false
-        }
-        Action::Stop => {
-            // Recheck the latest intent right before acting.
-            let fresh = match controller.store.get(id).await {
-                Ok(fresh) => fresh,
-                Err(err) => {
-                    warn!(pipeline_id = %id, error = %err, "intent recheck failed; stop deferred");
-                    return false;
-                }
-            };
-            if evaluate(controller, &fresh).0.action != Action::Stop {
-                return false;
-            }
-            match controller.runtime.stop(id) {
-                Ok(outcome) => info!(pipeline_id = %id, generation = fresh.generation, ?outcome,
-                    "stop requested for desired stopped intent"),
-                Err(err) => warn!(pipeline_id = %id, error = %err, "stop request failed"),
-            }
-            false
-        }
+    match action {
+        Action::None => {}
+        Action::Dispatch(intent) => dispatch(controller, slot, state, &record, intent).await,
         Action::RecordFailure(marker) => {
+            let generation = marker.generation;
             match controller.store.record_failure(id, &marker).await {
-                Ok(true) => error!(pipeline_id = %id, generation, run_id = %marker.run,
-                    failure = %marker.kind, error = %marker.message,
+                Ok(true) => error!(pipeline_id = %id, worker_id = %slot.id, generation,
+                    run_id = %marker.run, failure = %marker.kind, error = %marker.message,
                     "terminal failure recorded; generation blocked until retry or new intent"),
                 Ok(false) => info!(pipeline_id = %id, generation,
                     "terminal failure belongs to superseded intent; not recorded"),
                 Err(err) => warn!(pipeline_id = %id, generation, error = %err,
-                    "terminal failure not yet durable; kept locally and starts suppressed"),
+                    "terminal failure not yet durable; starts stay suppressed"),
             }
-            false
         }
     }
 }
 
-async fn start<S: Catalog, RT: Runtime>(controller: &Controller<S, RT>, record: PipelineRecord) {
-    let id: &PipelineId = record.id();
-    let fresh = match controller.store.get(id).await {
-        Ok(fresh) => fresh,
-        Err(err) => {
-            warn!(pipeline_id = %id, error = %err, "intent recheck failed; start deferred");
+/// Records the command durably, then sends it. A command whose recording
+/// fails or turns out stale is never sent.
+async fn dispatch<S: Catalog, W: WorkerApi>(
+    controller: &Controller<S, W>,
+    slot: &WorkerSlot<W>,
+    state: &WorkerState,
+    record: &PipelineRecord,
+    intent: Intent,
+) {
+    let id = record.id();
+    let (Some(assignment), Some(info), Some(inventory)) =
+        (&record.assignment, &state.info, &state.inventory)
+    else {
+        return;
+    };
+    let incarnation = info.incarnation.clone();
+    let generation = record.generation;
+    let command_id =
+        IntentCommand::command_id_for(&assignment.assignment_id, &incarnation, generation, intent);
+    if slot.sent_recently(id, &command_id, inventory.sequence) {
+        debug!(pipeline_id = %id, %command_id, "already sent; waiting for a newer observation");
+        return;
+    }
+    let entry = Dispatch {
+        worker_id: slot.id.clone(),
+        incarnation: incarnation.clone(),
+        generation,
+        intent: desired(intent),
+        command_id: command_id.clone(),
+        dispatched_at: Utc::now(),
+    };
+    match controller.store.record_dispatch(id, &assignment.assignment_id, &entry).await {
+        Ok(true) => {}
+        Ok(false) => {
+            debug!(pipeline_id = %id, %command_id, "intent or authorization changed; not sent");
             return;
         }
-    };
-    let (assessment, _) = evaluate(controller, &fresh);
-    if assessment.action != Action::Start {
-        return;
-    }
-    let spec = match controller.profiles.spec_for(&fresh.definition) {
-        Ok(spec) => spec,
-        Err(_) => return,
-    };
-    if let Err(err) = controller.runtime.register(spec) {
-        warn!(pipeline_id = %id, error = %err, "runtime rejected the pipeline definition");
-        controller.health.note(id, Some(err.to_string()));
-        return;
-    }
-    controller.health.note(id, None);
-    match controller.runtime.start(id, fresh.generation) {
-        Ok(run_id) => info!(pipeline_id = %id, generation = fresh.generation,
-            run_id = %controller.runtime.run_label(run_id), "start requested for desired running intent"),
-        Err(RuntimeError::Rejected(ManagerError::CapacityExhausted { limit })) => {
-            debug!(pipeline_id = %id, limit, "waiting for worker capacity");
+        Err(err) => {
+            warn!(pipeline_id = %id, %command_id, error = %err,
+                "dispatch could not be recorded; not sent");
+            return;
         }
-        Err(err) => warn!(pipeline_id = %id, error = %err, "start rejected by runtime"),
     }
+    slot.note_sent(id, &command_id, inventory.sequence);
+    let command = IntentCommand {
+        pipeline_id: id.clone(),
+        assignment_id: assignment.assignment_id.clone(),
+        worker_id: slot.id.clone(),
+        incarnation,
+        generation,
+        intent,
+        command_id: command_id.clone(),
+        definition: record.definition.clone(),
+    };
+    let timeout = controller.settings.rpc_timeout();
+    match slot.call(timeout, slot.api.apply(command)).await {
+        Ok(result) => {
+            use ApplyOutcome as O;
+            match result.outcome {
+                O::Accepted | O::AlreadyApplied => {
+                    controller.health.note(id, None);
+                    info!(pipeline_id = %id, worker_id = %slot.id, %command_id,
+                        outcome = %result.outcome, "intent delivered");
+                }
+                O::CapacityUnavailable | O::WaitingForStop | O::Draining => {
+                    debug!(pipeline_id = %id, worker_id = %slot.id, %command_id,
+                        outcome = %result.outcome, "intent recorded by worker; not admitted yet");
+                }
+                O::StaleGeneration => info!(pipeline_id = %id, worker_id = %slot.id, %command_id,
+                    "worker already knows a newer intent"),
+                O::WrongTarget | O::Conflict | O::CleanupUnconfirmed | O::Invalid => {
+                    controller
+                        .health
+                        .note(id, Some(format!("{}: {}", result.outcome, result.message)));
+                    warn!(pipeline_id = %id, worker_id = %slot.id, %command_id,
+                        outcome = %result.outcome, message = %result.message, "worker refused command");
+                }
+            }
+        }
+        Err(err) => warn!(pipeline_id = %id, worker_id = %slot.id, %command_id, error = %err,
+            "command outcome unknown; it may have taken effect. Re-observing before any replay"),
+    }
+    slot.poll_now.notify_one();
 }

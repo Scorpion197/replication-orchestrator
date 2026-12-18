@@ -1,8 +1,77 @@
-# Decision record (Milestones 1 and 2)
+# Decision record (Milestones 1-3)
 
-Short records of decisions and trade-offs. The first section answers the M2
-design questions (milestone2.md §14). The M1 answers (milestone1.md §7)
-follow.
+Short records of decisions and trade-offs. The first section answers the M3
+design questions (milestone3.md §15), followed by the M2 (§14) and M1 (§7)
+answers.
+
+## Answers to M3 spec §15
+
+1. **Remote adapter without leaking transport.**
+   - Controller logic depends on `ro_protocol::WorkerApi` (describe, inventory, apply) and on domain types only.
+   - The gRPC client (`GrpcWorker`) and the in-process `Agent` both implement it, and so does the faulty test transport.
+   - Prost types stay inside `ro-protocol::convert`. The ETL runtime and `PipelineManager` are unchanged.
+2. **Why polling is enough.**
+   - Each poll returns a complete, bounded inventory, so a lost message is repaired by the next poll.
+   - There is no stream state to resume. Commands are idempotent, so replay is safe.
+   - Streaming would be justified by thousands of pipelines per worker, or by sub-second reaction needs, measured in M7.
+3. **Six identities.**
+   - Worker id: a stable roster name.
+   - Endpoint: just an address. An answer under a different id is an identity conflict.
+   - Incarnation: random per process start.
+   - Assignment id: a random token per binding, stored in the catalog.
+   - Run id: per execution, labelled `<incarnation>-<n>`.
+   - Generation: a per-pipeline intent counter.
+   - The command id is `assignment/incarnation/generation/intent`.
+4. **Admission boundary.**
+   - The agent holds the pipeline's ledger lock, then calls `manager.start`. The watermark advances only in that same critical section, and only if the start is admitted.
+   - The lock order is always ledger, then manager.
+5. **Replay vs capacity rejection.**
+   - The watermark records `admitted_run`. A replay of an admitted generation answers `AlreadyApplied` with the same run.
+   - A capacity rejection advances nothing, so the same generation can be admitted later.
+6. **Stop for an absent pipeline.**
+   - A newer `Stopped` command always advances the watermark, even with no run. That record is the barrier.
+   - An older delayed start then gets `StaleGeneration`.
+   - The controller sends this barrier whenever it has dispatched anything to the current incarnation (tests W08 and C08).
+7. **Crash around dispatch.**
+   - The dispatch row is committed before the RPC, and only if the intent, binding and authorized incarnation are still current.
+   - It proves the controller *may* have sent the command. It does not prove delivery or admission.
+   - After a crash, the controller re-observes and either replays the identical command (idempotent) or sees it applied (C06).
+8. **Trust without synchronized clocks.**
+   - Freshness uses the controller's own monotonic clock: the time the reply was received.
+   - Worker timestamps are never compared with the controller's clock.
+   - Any failed poll makes the observation untrustworthy at once. Stale after `3 x poll + 2 x rpc timeout`.
+9. **Isolation between workers.**
+   - Each worker has its own poller, reconciler, RPC permit pool and per-call deadline (C11).
+10. **Failure seen during a partition.**
+    - The worker keeps the terminal state and the watermark.
+    - The controller records the failure before anything else happens for that pipeline. A start never follows an unrecorded failure of the same generation (C13).
+11. **Inventory content and bounds.**
+    - Each tracked pipeline carries its watermark (generation, intent, admitted run), status, last error and cleanup state.
+    - The worker refuses new pipelines beyond `agent.max_pipelines`, and messages are capped at 4 MiB. Nothing is silently truncated.
+12. **A new incarnation does not prove the old one stopped.**
+    - The old process may be alive behind another network path, or on another host using the same endpoint.
+    - Only the operator can check the host, process table or container runtime, so recovery needs `previous_process_terminated` plus a reason.
+13. **Stop while unreachable.**
+    - The API returns 202 with the new generation, while the observed state stays `unknown`.
+    - Clients must read `desired_state` as intent, not as an outcome.
+14. **Management-only network failure.**
+    - The controller→worker-a RPC goes through a proxy (Toxiproxy locally, a TCP proxy in tests).
+    - ETL connects directly to PostgreSQL and ClickHouse, so they are unaffected.
+15. **What PostgreSQL guarantees, and what it does not.**
+    - A logical slot can be active for only one connection. That is the real backstop against two executions of one pipeline.
+    - Destination writes, table-sync state and ETL's state store are outside that guarantee, and delivery stays at-least-once.
+16. **Measurements for M4/M5.**
+    - Per-worker active executions versus capacity, time from intent to converged, and poll RTT.
+    - Recovery frequency, how often recovery was uncertain, and per-pipeline WAL lag and memory.
+
+## Other decisions (M3)
+
+- **Static placement only.** The controller binds a pipeline only while it is stopped, and never rebinds it. Moving a pipeline is M5.
+- **Each worker resolves its own secrets.** The controller needs only its store password, and never sees source or destination credentials.
+- **Worker-reported definitions are checked.** A worker refuses a definition whose recorded scopes do not match its own profiles (`Invalid`).
+- **First contact authorizes only an empty worker.** A worker that already runs pipelines but was never authorized needs recovery.
+- **Recovery is never automatic, not even after a graceful restart.**
+- **No toxiproxy in tests.** The E2E suite uses an in-process TCP proxy, so it needs no extra container.
 
 ## Answers to M2 spec §14
 

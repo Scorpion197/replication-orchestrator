@@ -52,6 +52,21 @@ pub enum FailureKind {
     ForcedCancellation,
 }
 
+impl FailureKind {
+    pub const ALL: [Self; 6] = [
+        Self::StartupFailed,
+        Self::ExecutionError,
+        Self::UnexpectedCompletion,
+        Self::Panicked,
+        Self::ShutdownError,
+        Self::ForcedCancellation,
+    ];
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.to_string() == value)
+    }
+}
+
 impl fmt::Display for FailureKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self, f)

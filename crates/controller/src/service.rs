@@ -1,27 +1,30 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use chrono::{DateTime, Utc};
-use ro_common::{CleanupState, ConfigIssue, PipelineId, PipelineStatus, RuntimeOptions};
-use ro_store::{Catalog, Created, DesiredState, PipelineRecord, StoreError};
-use ro_worker::WorkerStatus;
-use serde::Serialize;
-use tokio::sync::Notify;
-use tracing::info;
+use ro_common::{
+    CleanupState, ConfigIssue, LifecycleState, PipelineId, PipelineStatus, RuntimeOptions,
+};
+use ro_protocol::{Execution, Intent, WorkerApi};
+use ro_store::{Catalog, Created, DesiredState, PipelineRecord, Recovery, StoreError};
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tracing::{info, warn};
 
 use crate::{
-    assess::{Condition, Inputs, Observation, ObservedState, assess},
+    assess::{Assessment, Condition, Inputs, ObservedState, Placement, assess, run_label},
+    config::ControllerSettings,
+    fleet::{Connectivity, Fleet, Verification, WorkerState},
     profiles::{CreatePipeline, Profiles},
-    runtime::{Runtime, RuntimeError},
 };
 
-/// State shared between the API and the reconciler of one control-plane instance.
+/// State shared between the API and the reconcilers of one control-plane instance.
 #[derive(Debug, Default)]
 pub struct Health {
     pub reconciler_running: AtomicBool,
@@ -30,6 +33,7 @@ pub struct Health {
 }
 
 impl Health {
+    /// Remembers why a worker last refused a command for this pipeline.
     pub fn note(&self, id: &PipelineId, message: Option<String>) {
         let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
         match message {
@@ -49,21 +53,28 @@ pub enum ServiceError {
     Invalid(Vec<ConfigIssue>),
     #[error(transparent)]
     Store(#[from] StoreError),
-    #[error(transparent)]
-    Runtime(#[from] RuntimeError),
     #[error("retry rejected: {0}")]
     RetryPrecondition(&'static str),
+    #[error("worker {0} is not in the roster")]
+    UnknownWorker(String),
+    #[error("recovery rejected: {0}")]
+    RecoveryPrecondition(String),
+    #[error("worker observation unavailable: {0}")]
+    WorkerUnavailable(String),
     #[error("control plane is shutting down")]
     ShuttingDown,
 }
 
 #[derive(Debug)]
-pub struct Controller<S, RT> {
+pub struct Controller<S, W> {
     pub store: S,
-    pub runtime: RT,
+    pub fleet: Fleet<W>,
     pub profiles: Arc<Profiles>,
+    pub settings: ControllerSettings,
     pub health: Arc<Health>,
-    pub wake: Arc<Notify>,
+    /// Bumped on every committed intent change; wakes the reconcilers.
+    pub intents: watch::Sender<u64>,
+    tokens: AtomicU64,
 }
 
 #[derive(Debug, Serialize)]
@@ -86,17 +97,51 @@ pub struct PipelineView {
     pub options: RuntimeOptions,
     pub desired_state: DesiredState,
     pub generation: u64,
+    pub assignment: Option<AssignmentView>,
     pub observed_state: ObservedState,
     pub condition: Condition,
     pub reason: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Whether `observed_state` and `run` come from a fresh, verified observation.
+    pub observation_fresh: bool,
+    pub observed_incarnation: Option<String>,
+    pub last_observed_at: Option<DateTime<Utc>>,
+    /// From the last observation, when the current one is not trustworthy.
+    /// Historical: it does not prove the execution is still in that state.
+    pub last_known_state: Option<ObservedState>,
+    pub watermark: Option<WatermarkView>,
     pub run: Option<RunView>,
+    pub last_known_run: Option<RunView>,
     pub last_run_error: Option<RunErrorView>,
     pub failure: Option<FailureView>,
+    pub dispatch: Option<DispatchView>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    pub observed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssignmentView {
+    pub worker_id: String,
+    pub assignment_id: String,
+    pub assigned_at: DateTime<Utc>,
+    pub authorized_incarnation: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WatermarkView {
+    pub generation: u64,
+    pub intent: String,
+    pub admitted_run: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DispatchView {
+    pub generation: u64,
+    pub intent: DesiredState,
+    pub incarnation: String,
+    pub command_id: String,
+    pub dispatched_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,15 +176,173 @@ pub struct FailureView {
     pub blocking: bool,
 }
 
+#[derive(Debug, Serialize)]
+pub struct WorkerView {
+    pub id: String,
+    pub endpoint: String,
+    /// Combined summary: unknown, reachable, suspect, unreachable, stale,
+    /// draining, identity_conflict, incompatible or recovery_required.
+    pub status: &'static str,
+    pub connectivity: Connectivity,
+    /// Why the responding process may not receive commands, if it may not.
+    pub condition: Option<String>,
+    pub authorized_incarnation: Option<String>,
+    pub observed_incarnation: Option<String>,
+    pub protocol_version: Option<u32>,
+    pub capacity: Option<CapacityView>,
+    pub draining: Option<bool>,
+    pub observation_fresh: bool,
+    pub last_observed_at: Option<DateTime<Utc>>,
+    pub observation_age_ms: Option<u64>,
+    pub consecutive_failures: u32,
+    pub last_error: Option<String>,
+    pub executions: Option<usize>,
+    pub assigned_pipelines: Vec<PipelineId>,
+    pub recovery: Option<RecoveryView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CapacityView {
+    pub active_executions: usize,
+    pub max_active_executions: usize,
+    pub unconfirmed_tasks: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecoveryView {
+    pub previous_incarnation: String,
+    pub reason: Option<String>,
+    pub recovered_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoverRequest {
+    pub expected_incarnation: String,
+    pub replacement_incarnation: String,
+    /// The operator's attestation that the previous process has exited.
+    pub previous_process_terminated: bool,
+    pub reason: String,
+    /// Required when the previous incarnation's last state is unknown or uncertain.
+    #[serde(default)]
+    pub acknowledge_uncertainty: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecoverView {
+    pub worker_id: String,
+    pub authorized_incarnation: String,
+    pub previous_incarnation: Option<String>,
+    pub changed: bool,
+    /// clean, uncertain or unknown: what was known about the previous process.
+    pub previous_state: &'static str,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssignView {
+    pub id: PipelineId,
+    pub worker_id: String,
+    pub assignment_id: String,
+    pub changed: bool,
+}
+
 fn ts(t: SystemTime) -> DateTime<Utc> {
     DateTime::<Utc>::from(t)
 }
 
-impl<S: Catalog, RT: Runtime> Controller<S, RT> {
-    pub fn new(store: S, runtime: RT, profiles: Arc<Profiles>) -> Self {
+/// Assesses one record against its worker's latest observation.
+pub fn assess_record(
+    record: &PipelineRecord,
+    worker: Option<&WorkerState>,
+    stale_after: Duration,
+    definition_error: Option<&str>,
+) -> Assessment {
+    let detail: String;
+    let placement = match (&record.assignment, worker) {
+        (None, _) => Placement::Unassigned,
+        (Some(_), None) => Placement::Blocked {
+            reason: "worker_not_in_roster",
+            detail: "the bound worker is not in this controller's roster",
+        },
+        (Some(_), Some(st)) if !st.latest_ok || st.inventory.is_none() || st.info.is_none() => {
+            detail = format!(
+                "no trustworthy observation of the worker{}; its executions may still be running",
+                st.last_error.as_ref().map_or_else(String::new, |e| format!(" ({e})"))
+            );
+            let reason = if st.connectivity == Connectivity::Unknown {
+                "worker_not_yet_observed"
+            } else {
+                "worker_unreachable"
+            };
+            Placement::Unobserved { reason, detail: &detail }
+        }
+        (Some(_), Some(st)) => match &st.verification {
+            Verification::IdentityConflict(m) => {
+                Placement::Blocked { reason: "worker_identity_conflict", detail: m }
+            }
+            Verification::Incompatible(m) => {
+                Placement::Blocked { reason: "worker_protocol_incompatible", detail: m }
+            }
+            Verification::RecoveryRequired { reason, .. } => {
+                Placement::Blocked { reason: "worker_recovery_required", detail: reason }
+            }
+            Verification::Pending(m) => {
+                Placement::Unobserved { reason: "worker_not_authorized", detail: m }
+            }
+            Verification::Verified if !st.trustworthy(stale_after) => Placement::Unobserved {
+                reason: "observation_stale",
+                detail: "the latest observation is too old to act on",
+            },
+            Verification::Verified => {
+                let info = st.info.as_ref().expect("checked");
+                let inventory = st.inventory.as_ref().expect("checked");
+                Placement::Observed {
+                    incarnation: &info.incarnation,
+                    info,
+                    execution: inventory.get(record.id()),
+                }
+            }
+        },
+    };
+    assess(&Inputs { record, placement, definition_error })
+}
+
+fn run_view(incarnation: &str, s: &PipelineStatus) -> Option<RunView> {
+    s.run.as_ref().map(|r| RunView {
+        run_id: run_label(incarnation, r.run_id),
+        generation: r.generation,
+        attempt: r.attempt,
+        started_at: ts(r.started_at),
+        ready_at: r.ready_at.map(ts),
+        ended_at: r.ended_at.map(ts),
+        stop_requested: r.stop_requested,
+        cleanup: match s.cleanup {
+            CleanupState::Confirmed => "confirmed",
+            CleanupState::Unconfirmed => "unconfirmed",
+        },
+    })
+}
+
+impl<S: Catalog, W: WorkerApi> Controller<S, W> {
+    pub fn new(
+        store: S,
+        fleet: Fleet<W>,
+        profiles: Arc<Profiles>,
+        settings: ControllerSettings,
+    ) -> Self {
         let health = Health::default();
         health.accepting.store(true, Ordering::SeqCst);
-        Self { store, runtime, profiles, health: Arc::new(health), wake: Arc::new(Notify::new()) }
+        let (intents, _) = watch::channel(0);
+        Self {
+            store,
+            fleet,
+            profiles,
+            settings,
+            health: Arc::new(health),
+            intents,
+            tokens: AtomicU64::new(0),
+        }
     }
 
     fn accepting(&self) -> Result<(), ServiceError> {
@@ -148,6 +351,20 @@ impl<S: Catalog, RT: Runtime> Controller<S, RT> {
         } else {
             Err(ServiceError::ShuttingDown)
         }
+    }
+
+    fn intent_committed(&self) {
+        self.intents.send_modify(|v| *v += 1);
+    }
+
+    fn worker_state(&self, record: &PipelineRecord) -> Option<WorkerState> {
+        let assignment = record.assignment.as_ref()?;
+        self.fleet.get(&assignment.worker_id).map(|slot| slot.state())
+    }
+
+    pub fn assess(&self, record: &PipelineRecord, worker: Option<&WorkerState>) -> Assessment {
+        let definition_error = self.profiles.spec_for(&record.definition).err();
+        assess_record(record, worker, self.settings.stale_after(), definition_error.as_deref())
     }
 
     pub async fn create(
@@ -161,7 +378,8 @@ impl<S: Catalog, RT: Runtime> Controller<S, RT> {
             Created::Existing(record) => (false, record),
         };
         if created {
-            info!(pipeline_id = %record.id(), generation = record.generation, "pipeline created (desired stopped)");
+            info!(pipeline_id = %record.id(), generation = record.generation,
+                "pipeline created (desired stopped, unassigned)");
         }
         Ok((created, self.view(record)))
     }
@@ -183,8 +401,10 @@ impl<S: Catalog, RT: Runtime> Controller<S, RT> {
         let change = self.store.set_desired(id, desired).await?;
         let record = &change.record;
         if change.changed {
-            info!(pipeline_id = %id, desired = %desired, generation = record.generation, "intent committed");
-            self.wake.notify_one();
+            info!(pipeline_id = %id, desired = %desired, generation = record.generation,
+                worker_id = record.assignment.as_ref().map_or("-", |a| a.worker_id.as_str()),
+                "intent committed");
+            self.intent_committed();
         }
         Ok(IntentView {
             id: id.clone(),
@@ -200,19 +420,30 @@ impl<S: Catalog, RT: Runtime> Controller<S, RT> {
         expected_generation: u64,
     ) -> Result<IntentView, ServiceError> {
         self.accepting()?;
-        if let Some(status) = self.runtime.observe(id)? {
-            if status.state.is_active() {
-                return Err(ServiceError::RetryPrecondition("an execution is still active"));
-            }
-            if status.cleanup == CleanupState::Unconfirmed {
-                return Err(ServiceError::RetryPrecondition(
-                    "cleanup of the failed execution is unconfirmed; restart the process first",
+        let current = self.store.get(id).await?;
+        if let Some(state) = self.worker_state(&current) {
+            let stale_after = self.settings.stale_after();
+            if !state.trustworthy(stale_after) {
+                return Err(ServiceError::WorkerUnavailable(
+                    "the bound worker has no trustworthy observation; retry later".into(),
                 ));
+            }
+            let status =
+                state.inventory.as_ref().and_then(|i| i.get(id)).and_then(|e| e.status.as_ref());
+            if let Some(status) = status {
+                if status.state.is_active() {
+                    return Err(ServiceError::RetryPrecondition("an execution is still active"));
+                }
+                if status.cleanup == CleanupState::Unconfirmed {
+                    return Err(ServiceError::RetryPrecondition(
+                        "cleanup of the failed execution is unconfirmed; restart the worker first",
+                    ));
+                }
             }
         }
         let record = self.store.retry(id, expected_generation).await?;
         info!(pipeline_id = %id, generation = record.generation, "retry committed");
-        self.wake.notify_one();
+        self.intent_committed();
         Ok(IntentView {
             id: id.clone(),
             desired_state: record.desired,
@@ -221,68 +452,255 @@ impl<S: Catalog, RT: Runtime> Controller<S, RT> {
         })
     }
 
+    pub async fn assign(
+        &self,
+        id: &PipelineId,
+        worker_id: &str,
+    ) -> Result<AssignView, ServiceError> {
+        self.accepting()?;
+        if self.fleet.get(worker_id).is_none() {
+            return Err(ServiceError::UnknownWorker(worker_id.to_owned()));
+        }
+        let token = self.new_assignment_id(id, worker_id);
+        let change = self.store.assign(id, worker_id, &token).await?;
+        let assignment = change.record.assignment.clone().expect("assigned");
+        if change.changed {
+            info!(pipeline_id = %id, %worker_id, assignment_id = %assignment.assignment_id,
+                "pipeline bound to worker");
+            self.intent_committed();
+        }
+        Ok(AssignView {
+            id: id.clone(),
+            worker_id: assignment.worker_id,
+            assignment_id: assignment.assignment_id,
+            changed: change.changed,
+        })
+    }
+
+    fn new_assignment_id(&self, id: &PipelineId, worker_id: &str) -> String {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() & 0xffff_ffff_ffff);
+        let n = self.tokens.fetch_add(1, Ordering::Relaxed);
+        format!("{id}@{worker_id}-{nanos:012x}{n:x}")
+    }
+
+    pub async fn workers(&self) -> Vec<WorkerView> {
+        let records = self.store.workers().await.ok();
+        let pipelines = self.store.list().await.ok();
+        self.fleet
+            .slots()
+            .map(|slot| {
+                let mut assigned = Vec::new();
+                for record in pipelines.iter().flatten() {
+                    if record.assignment.as_ref().is_some_and(|a| a.worker_id == slot.id) {
+                        assigned.push(record.id().clone());
+                    }
+                }
+                let record = records.as_ref().and_then(|r| r.iter().find(|w| w.id == slot.id));
+                self.worker_view(&slot.id, &slot.endpoint, &slot.state(), record, assigned)
+            })
+            .collect()
+    }
+
+    pub async fn worker(&self, id: &str) -> Result<WorkerView, ServiceError> {
+        self.workers()
+            .await
+            .into_iter()
+            .find(|w| w.id == id)
+            .ok_or_else(|| ServiceError::UnknownWorker(id.to_owned()))
+    }
+
+    fn worker_view(
+        &self,
+        id: &str,
+        endpoint: &str,
+        st: &WorkerState,
+        record: Option<&ro_store::WorkerRecord>,
+        assigned_pipelines: Vec<PipelineId>,
+    ) -> WorkerView {
+        let stale_after = self.settings.stale_after();
+        let condition = match &st.verification {
+            Verification::Verified => None,
+            Verification::Pending(m)
+            | Verification::IdentityConflict(m)
+            | Verification::Incompatible(m) => Some(m.clone()),
+            Verification::RecoveryRequired { reason, .. } => Some(reason.clone()),
+        };
+        WorkerView {
+            id: id.to_owned(),
+            endpoint: endpoint.to_owned(),
+            status: st.status(stale_after),
+            connectivity: st.connectivity,
+            condition,
+            authorized_incarnation: record
+                .map(|r| r.authorized_incarnation.clone())
+                .or_else(|| st.authorized.clone()),
+            observed_incarnation: st.info.as_ref().map(|i| i.incarnation.clone()),
+            protocol_version: st.info.as_ref().map(|i| i.protocol_version),
+            capacity: st.info.as_ref().map(|i| CapacityView {
+                active_executions: i.active_executions,
+                max_active_executions: i.max_active_executions,
+                unconfirmed_tasks: i.unconfirmed_tasks,
+            }),
+            draining: st.info.as_ref().map(|i| i.draining),
+            observation_fresh: st.trustworthy(stale_after),
+            last_observed_at: st.received_wall,
+            observation_age_ms: st.age().map(|a| a.as_millis() as u64),
+            consecutive_failures: st.consecutive_failures,
+            last_error: st.last_error.clone(),
+            executions: st.inventory.as_ref().map(|i| i.executions.len()),
+            assigned_pipelines,
+            recovery: record.and_then(|r| {
+                r.previous_incarnation.as_ref().map(|p| RecoveryView {
+                    previous_incarnation: p.clone(),
+                    reason: r.recovery_reason.clone(),
+                    recovered_at: r.recovered_at,
+                })
+            }),
+        }
+    }
+
+    /// Authorizes a replacement process for a worker after the operator has
+    /// verified that the previous one exited. Never automatic.
+    pub async fn recover(
+        &self,
+        worker_id: &str,
+        request: RecoverRequest,
+    ) -> Result<RecoverView, ServiceError> {
+        self.accepting()?;
+        let slot = self
+            .fleet
+            .get(worker_id)
+            .ok_or_else(|| ServiceError::UnknownWorker(worker_id.into()))?;
+        let fail = |m: &str| Err(ServiceError::RecoveryPrecondition(m.to_owned()));
+        if !request.previous_process_terminated {
+            return fail(
+                "verify that the previous process has exited, then set previous_process_terminated",
+            );
+        }
+        if request.reason.trim().is_empty() {
+            return fail("reason is required");
+        }
+        if request.expected_incarnation == request.replacement_incarnation {
+            return fail("expected and replacement incarnations are the same");
+        }
+        let current = self.store.workers().await?.into_iter().find(|w| w.id == worker_id);
+        if let Some(w) = &current {
+            let replay = w.authorized_incarnation == request.replacement_incarnation
+                && w.previous_incarnation.as_deref() == Some(request.expected_incarnation.as_str());
+            if replay {
+                return Ok(RecoverView {
+                    worker_id: worker_id.to_owned(),
+                    authorized_incarnation: w.authorized_incarnation.clone(),
+                    previous_incarnation: w.previous_incarnation.clone(),
+                    changed: false,
+                    previous_state: "clean",
+                    notes: vec!["already recovered; nothing changed".into()],
+                });
+            }
+        }
+        let st = slot.state();
+        let (Some(info), Some(inventory), true) = (&st.info, &st.inventory, st.latest_ok) else {
+            return fail(
+                "the worker is not reachable; recovery needs a fresh observation of the replacement",
+            );
+        };
+        if info.worker_id != worker_id {
+            return fail("the endpoint answers as a different worker id");
+        }
+        if info.incarnation != request.replacement_incarnation {
+            return Err(ServiceError::RecoveryPrecondition(format!(
+                "the worker currently answers as incarnation {}, not {}",
+                info.incarnation, request.replacement_incarnation
+            )));
+        }
+        if !inventory.executions.is_empty() {
+            return fail("the replacement already reports executions; it must start empty");
+        }
+        let records = self.store.list().await?;
+        let (previous_state, notes) = previous_state(&st, &request.expected_incarnation, &records);
+        if previous_state != "clean" && !request.acknowledge_uncertainty {
+            return Err(ServiceError::RecoveryPrecondition(format!(
+                "the previous incarnation's last state is {previous_state}: {}; review it and \
+                 resend with acknowledge_uncertainty=true",
+                notes.join("; ")
+            )));
+        }
+        let (record, changed) = self
+            .store
+            .recover_worker(&Recovery {
+                worker_id: worker_id.to_owned(),
+                expected_incarnation: request.expected_incarnation.clone(),
+                replacement_incarnation: request.replacement_incarnation.clone(),
+                reason: request.reason.clone(),
+            })
+            .await?;
+        if changed {
+            warn!(%worker_id, previous = %request.expected_incarnation,
+                replacement = %request.replacement_incarnation, reason = %request.reason,
+                previous_state, "operator recovery: replacement incarnation authorized");
+            slot.poll_now.notify_one();
+            self.intent_committed();
+        }
+        Ok(RecoverView {
+            worker_id: worker_id.to_owned(),
+            authorized_incarnation: record.authorized_incarnation,
+            previous_incarnation: record.previous_incarnation,
+            changed,
+            previous_state,
+            notes,
+        })
+    }
+
     pub async fn ready(&self) -> (bool, serde_json::Value) {
         let store = self.store.ping().await;
         let reconciler = self.health.reconciler_running.load(Ordering::SeqCst);
         let accepting = self.health.accepting.load(Ordering::SeqCst);
-        let worker = self.runtime.capacity().ok();
         let ready = store.is_ok() && reconciler && accepting;
+        let stale_after = self.settings.stale_after();
+        let workers: BTreeMap<&str, &str> =
+            self.fleet.slots().map(|s| (s.id.as_str(), s.state().status(stale_after))).collect();
         let body = serde_json::json!({
             "ready": ready,
             "store": if store.is_ok() { "ok" } else { "unavailable" },
             "reconciler": if reconciler { "running" } else { "stopped" },
             "accepting_requests": accepting,
-            "worker": worker.map(|w| serde_json::json!({
-                "active_executions": w.active_executions,
-                "max_active_executions": w.max_active_executions,
-                "unconfirmed_tasks": w.unconfirmed_tasks,
-                "shutting_down": w.shutting_down,
-            })),
+            "workers": workers,
         });
         (ready, body)
     }
 
     pub fn view(&self, record: PipelineRecord) -> PipelineView {
         let id = record.id().clone();
-        let observed = self.runtime.observe(&id);
-        let worker: Option<WorkerStatus> = self.runtime.capacity().ok();
-        let observation = match &observed {
-            Err(_) => Observation::Unavailable,
-            Ok(None) => Observation::Absent,
-            Ok(Some(status)) => Observation::Present(status),
-        };
-        let definition_error =
-            self.profiles.spec_for(&record.definition).err().or_else(|| self.health.note_for(&id));
-        let assessment = assess(
-            &Inputs {
-                record: &record,
-                observation,
-                worker,
-                definition_error: definition_error.as_deref(),
-            },
-            |r| self.runtime.run_label(r),
-        );
-        let status: Option<&PipelineStatus> = observed.as_ref().ok().and_then(Option::as_ref);
-        let run = status.and_then(|s| {
-            s.run.as_ref().map(|r| RunView {
-                run_id: self.runtime.run_label(r.run_id),
-                generation: r.generation,
-                attempt: r.attempt,
-                started_at: ts(r.started_at),
-                ready_at: r.ready_at.map(ts),
-                ended_at: r.ended_at.map(ts),
-                stop_requested: r.stop_requested,
-                cleanup: match s.cleanup {
-                    CleanupState::Confirmed => "confirmed",
-                    CleanupState::Unconfirmed => "unconfirmed",
-                },
-            })
+        let worker = self.worker_state(&record);
+        let mut assessment = self.assess(&record, worker.as_ref());
+        if let Some(note) = self.health.note_for(&id) {
+            let detail = assessment.detail.take().map_or(String::new(), |d| format!("{d}; "));
+            assessment.detail = Some(format!("{detail}worker refused the last command: {note}"));
+        }
+        let fresh = assessment.observed != ObservedState::Unknown
+            && worker.as_ref().is_some_and(|w| w.trustworthy(self.settings.stale_after()));
+        let cached: Option<(&str, &Execution)> = worker.as_ref().and_then(|w| {
+            let inventory = w.inventory.as_ref()?;
+            Some((inventory.incarnation.as_str(), inventory.get(&id)?))
         });
+        let status = cached.and_then(|(_, e)| e.status.as_ref());
+        let incarnation = cached.map_or("", |(i, _)| i);
+        let run = status.and_then(|s| run_view(incarnation, s));
+        let last_known_state = (!fresh && record.assignment.is_some())
+            .then(|| status.map(|s| ObservedState::from(s.state)))
+            .flatten();
         let last_run_error = status.and_then(|s| s.last_error.as_ref()).map(|e| RunErrorView {
-            run_id: self.runtime.run_label(e.run_id),
+            run_id: run_label(incarnation, e.run_id),
             kind: e.kind.to_string(),
             message: e.message.clone(),
             at: ts(e.at),
+        });
+        let watermark = cached.map(|(i, e)| WatermarkView {
+            generation: e.watermark.generation,
+            intent: e.watermark.intent.to_string(),
+            admitted_run: e.watermark.admitted_run.map(|r| run_label(i, r)),
         });
         let blocked = record.is_blocked();
         let failure = record.failure.as_ref().map(|f| FailureView {
@@ -293,6 +711,19 @@ impl<S: Catalog, RT: Runtime> Controller<S, RT> {
             cleanup: if f.cleanup_confirmed { "confirmed" } else { "unconfirmed" },
             at: f.at,
             blocking: blocked,
+        });
+        let assignment = record.assignment.as_ref().map(|a| AssignmentView {
+            worker_id: a.worker_id.clone(),
+            assignment_id: a.assignment_id.clone(),
+            assigned_at: a.assigned_at,
+            authorized_incarnation: worker.as_ref().and_then(|w| w.authorized.clone()),
+        });
+        let dispatch = record.dispatch.as_ref().map(|d| DispatchView {
+            generation: d.generation,
+            intent: d.intent,
+            incarnation: d.incarnation.clone(),
+            command_id: d.command_id.clone(),
+            dispatched_at: d.dispatched_at,
         });
         let d = record.definition;
         PipelineView {
@@ -306,16 +737,93 @@ impl<S: Catalog, RT: Runtime> Controller<S, RT> {
             options: d.options,
             desired_state: record.desired,
             generation: record.generation,
+            assignment,
             observed_state: assessment.observed,
             condition: assessment.condition,
             reason: assessment.reason,
             detail: assessment.detail,
-            run,
+            observation_fresh: fresh,
+            observed_incarnation: worker
+                .as_ref()
+                .and_then(|w| w.info.as_ref())
+                .map(|i| i.incarnation.clone()),
+            last_observed_at: worker.as_ref().and_then(|w| w.received_wall),
+            last_known_state,
+            watermark,
+            run: if fresh { run } else { None },
+            last_known_run: if fresh {
+                None
+            } else {
+                status.and_then(|s| run_view(incarnation, s))
+            },
             last_run_error,
             failure,
+            dispatch,
             created_at: record.created_at,
             updated_at: record.updated_at,
-            observed_at: Utc::now(),
         }
+    }
+}
+
+/// What the controller last saw of the incarnation being replaced.
+fn previous_state(
+    st: &WorkerState,
+    expected: &str,
+    records: &[PipelineRecord],
+) -> (&'static str, Vec<String>) {
+    let Some(inventory) = st.authorized_inventory.as_ref().filter(|i| i.incarnation == expected)
+    else {
+        return (
+            "unknown",
+            vec![format!(
+                "this controller has no observation of incarnation {expected} (it may have \
+                 restarted since); terminal outcomes it did not record are unknown"
+            )],
+        );
+    };
+    let mut notes = Vec::new();
+    for execution in &inventory.executions {
+        let Some(status) = &execution.status else { continue };
+        if status.cleanup == CleanupState::Unconfirmed {
+            notes.push(format!(
+                "{}: cleanup of the last run was unconfirmed",
+                execution.pipeline_id
+            ));
+        }
+        if status.state == LifecycleState::Failed {
+            let recorded = records.iter().any(|r| {
+                r.id() == &execution.pipeline_id
+                    && r.failure.as_ref().is_some_and(|f| {
+                        Some(f.generation) == status.run.as_ref().and_then(|run| run.generation)
+                    })
+            });
+            if !recorded {
+                notes.push(format!(
+                    "{}: a terminal failure was observed but never recorded",
+                    execution.pipeline_id
+                ));
+            }
+        }
+    }
+    if notes.is_empty() {
+        let active = inventory
+            .executions
+            .iter()
+            .filter(|e| e.status.as_ref().is_some_and(|s| s.state.is_active()))
+            .count();
+        notes.push(format!(
+            "{active} execution(s) were active when last observed; eligible pipelines resume from \
+             durable ETL state"
+        ));
+        ("clean", notes)
+    } else {
+        ("uncertain", notes)
+    }
+}
+
+pub(crate) fn desired(intent: Intent) -> DesiredState {
+    match intent {
+        Intent::Running => DesiredState::Running,
+        Intent::Stopped => DesiredState::Stopped,
     }
 }

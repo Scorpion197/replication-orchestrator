@@ -1,5 +1,7 @@
 # Manual testing (Milestone 2: control plane)
 
+> Superseded by [manual-testing-m3.md](manual-testing-m3.md): since M3 the controller no longer runs pipelines itself.
+
 You need **two terminal windows**, both opened in the project folder.
 
 - **Terminal A** runs the controller. You only start and stop it there.

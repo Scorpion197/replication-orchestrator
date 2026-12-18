@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
     net::SocketAddr,
     path::PathBuf,
@@ -14,10 +14,9 @@ use std::{
 };
 
 use ro_common::{PostgresEndpoint, Secret, SecretError, SecretRef, SecretResolver};
-use ro_controller::{AppConfig, ControlPlane, Controller, LocalRuntime, PlaneOptions, Profiles};
-use ro_replication::etl_runtime::{EtlRuntime, prepare_source};
+use ro_controller::AppConfig;
+use ro_replication::etl_runtime::prepare_source;
 use ro_store::{PgStore, StoreSettings};
-use ro_worker::{PipelineManager, ShutdownReport};
 use serde_json::{Value, json};
 use sqlx::{
     AssertSqlSafe, Connection, Executor, PgConnection, PgPool,
@@ -215,46 +214,10 @@ impl OrchDb {
     }
 }
 
-pub fn config_toml(
-    orch_db: &str,
-    listen: SocketAddr,
-    store_port: u16,
-    max_active: usize,
-) -> String {
+fn profiles_toml() -> String {
     let e = env();
     format!(
         r#"
-[controller]
-listen = "{listen}"
-reconcile_interval_ms = 500
-action_concurrency = 4
-backoff_initial_ms = 100
-backoff_max_ms = 1000
-startup_timeout_ms = 20000
-component_stop_timeout_ms = 5000
-
-[store]
-host = "{oh}"
-port = {store_port}
-database = "{odb}"
-user = "postgres"
-password = {{ env = "RO_IT_ORCH_PASSWORD" }}
-connect_timeout_ms = 1000
-statement_timeout_ms = 2000
-
-[worker]
-max_active_executions = {max_active}
-[worker.shutdown]
-stop_grace_period_ms = 20000
-abort_timeout_ms = 5000
-
-[pipeline_defaults]
-batch_max_fill_ms = 300
-max_table_sync_workers = 2
-shutdown_drain_timeout_ms = 5000
-table_error_retry_delay_ms = 2000
-memory_backpressure = {{ enabled = false }}
-
 [profiles.source.source-it]
 host = "{sh}"
 port = {sp}
@@ -283,8 +246,6 @@ url = "{ch}"
 user = "orchestrator"
 password = {{ env = "RO_CLICKHOUSE_PASSWORD" }}
 "#,
-        oh = e.orch_host,
-        odb = orch_db,
         sh = e.source_host,
         sp = e.source_port,
         th = e.state_host,
@@ -293,9 +254,74 @@ password = {{ env = "RO_CLICKHOUSE_PASSWORD" }}
     )
 }
 
-pub fn config(orch_db: &str, store_port: u16, max_active: usize) -> AppConfig {
+/// Controller configuration with a roster of `(worker id, endpoint)`.
+pub fn config_toml(
+    orch_db: &str,
+    listen: SocketAddr,
+    store_port: u16,
+    roster: &[(String, String)],
+) -> String {
+    let e = env();
+    let mut text = format!(
+        r#"
+[controller]
+listen = "{listen}"
+reconcile_interval_ms = 500
+action_concurrency = 4
+backoff_initial_ms = 100
+backoff_max_ms = 1000
+startup_timeout_ms = 20000
+component_stop_timeout_ms = 5000
+poll_interval_ms = 300
+rpc_timeout_ms = 2000
+unreachable_after = 3
+poll_backoff_initial_ms = 100
+poll_backoff_max_ms = 1000
+
+[store]
+host = "{oh}"
+port = {store_port}
+database = "{orch_db}"
+user = "postgres"
+password = {{ env = "RO_IT_ORCH_PASSWORD" }}
+connect_timeout_ms = 1000
+statement_timeout_ms = 2000
+
+[pipeline_defaults]
+batch_max_fill_ms = 300
+max_table_sync_workers = 2
+shutdown_drain_timeout_ms = 5000
+table_error_retry_delay_ms = 2000
+memory_backpressure = {{ enabled = false }}
+"#,
+        oh = e.orch_host,
+    );
+    for (id, endpoint) in roster {
+        text.push_str(&format!("\n[[workers]]\nid = \"{id}\"\nendpoint = \"{endpoint}\"\n"));
+    }
+    text + &profiles_toml()
+}
+
+pub fn config(orch_db: &str, store_port: u16, roster: &[(String, String)]) -> AppConfig {
     let listen = SocketAddr::from(([127, 0, 0, 1], 0));
-    AppConfig::from_toml_str(&config_toml(orch_db, listen, store_port, max_active)).unwrap()
+    AppConfig::from_toml_str(&config_toml(orch_db, listen, store_port, roster)).unwrap()
+}
+
+/// Managed-mode worker configuration.
+pub fn worker_toml(id: &str, listen: SocketAddr, max_active: usize) -> String {
+    format!(
+        r#"
+[agent]
+id = "{id}"
+listen = "{listen}"
+
+[worker]
+max_active_executions = {max_active}
+[worker.shutdown]
+stop_grace_period_ms = 20000
+abort_timeout_ms = 5000
+"#
+    ) + &profiles_toml()
 }
 
 #[derive(Debug, Clone)]
@@ -387,18 +413,12 @@ impl Fixture {
         Self { suffix, pipes, orch, source, state, ch }
     }
 
-    pub fn config_toml(&self, listen: SocketAddr, store_port: u16, max_active: usize) -> String {
-        config_toml(&self.orch.name, listen, store_port, max_active)
+    pub fn config(&self, store_port: u16, roster: &[(String, String)]) -> AppConfig {
+        config(&self.orch.name, store_port, roster)
     }
 
-    pub fn config(&self, store_port: u16, max_active: usize) -> AppConfig {
-        config(&self.orch.name, store_port, max_active)
-    }
-
-    pub fn write_config(&self, listen: SocketAddr, max_active: usize) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("ro-cp-it-{}.toml", self.suffix));
-        std::fs::write(&path, self.config_toml(listen, env().orch_port, max_active)).unwrap();
-        path
+    pub fn path(&self, name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ro-cp-it-{}-{name}.toml", self.suffix))
     }
 
     pub async fn exec(&self, sql: &str) {
@@ -540,70 +560,6 @@ impl Fixture {
     }
 }
 
-pub type Ctl = Controller<PgStore, LocalRuntime<EtlRuntime>>;
-
-/// The whole application in-process: worker runtime plus management components.
-pub struct App {
-    pub manager: PipelineManager<EtlRuntime>,
-    pub runtime: LocalRuntime<EtlRuntime>,
-    pub store: PgStore,
-    pub config: AppConfig,
-    pub secrets: SwitchableSecrets,
-    plane: Option<ControlPlane<PgStore, LocalRuntime<EtlRuntime>>>,
-    pub client: Client,
-}
-
-impl App {
-    pub async fn start(config: AppConfig, store: PgStore, secrets: SwitchableSecrets) -> Self {
-        let manager = PipelineManager::new(
-            EtlRuntime::new(Arc::new(secrets.clone())),
-            config.worker.clone(),
-            Vec::new(),
-        )
-        .unwrap();
-        let runtime = LocalRuntime::new(manager.clone(), ro_controller::new_incarnation());
-        let mut app = Self {
-            manager,
-            runtime,
-            store,
-            config,
-            secrets,
-            plane: None,
-            client: Client::new("http://unused".into()),
-        };
-        app.start_components().await;
-        app
-    }
-
-    pub async fn start_components(&mut self) {
-        let controller: Arc<Ctl> = Arc::new(Controller::new(
-            self.store.clone(),
-            self.runtime.clone(),
-            Arc::new(Profiles::from_config(&self.config)),
-        ));
-        let plane = ControlPlane::start(
-            controller,
-            self.config.controller.clone(),
-            PlaneOptions { listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))), reconcile: true },
-        )
-        .await
-        .unwrap();
-        self.client = Client::new(format!("http://{}", plane.local_addr().unwrap()));
-        self.plane = Some(plane);
-    }
-
-    pub async fn stop_components(&mut self) {
-        if let Some(plane) = self.plane.take() {
-            assert!(plane.stop().await);
-        }
-    }
-
-    pub async fn shutdown(mut self) -> ShutdownReport {
-        self.stop_components().await;
-        self.manager.shutdown().await
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Client {
     pub base: String,
@@ -636,6 +592,46 @@ impl Client {
             request = request.json(&body);
         }
         self.send(request).await
+    }
+
+    pub async fn put(&self, path: &str, body: Value) -> (u16, Value) {
+        self.send(self.http.put(format!("{}{path}", self.base)).json(&body)).await
+    }
+
+    pub async fn assign(&self, pipe: &Pipe, worker: &str) -> (u16, Value) {
+        let path = format!("/v1/pipelines/{}/assignment", pipe.id);
+        self.put(&path, json!({ "worker_id": worker })).await
+    }
+
+    /// Creates and binds a pipeline.
+    pub async fn define(&self, pipe: &Pipe, state_profile: &str, worker: &str) {
+        let (status, body) = self.create(pipe, state_profile).await;
+        assert_eq!(status, 201, "{body}");
+        let (status, body) = self.assign(pipe, worker).await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    pub async fn worker(&self, id: &str) -> Value {
+        let (status, body) = self.get(&format!("/v1/workers/{id}")).await;
+        assert_eq!(status, 200, "{body}");
+        body
+    }
+
+    pub async fn wait_worker(
+        &self,
+        id: &str,
+        deadline: Duration,
+        predicate: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let start = Instant::now();
+        loop {
+            let (status, body) = self.get(&format!("/v1/workers/{id}")).await;
+            if status == 200 && predicate(&body) {
+                return body;
+            }
+            assert!(start.elapsed() < deadline, "worker {id}: timed out; last {body}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     pub async fn create(&self, pipe: &Pipe, state_profile: &str) -> (u16, Value) {
@@ -828,5 +824,224 @@ impl ControllerProcess {
 
     pub fn stdout(&self) -> String {
         std::fs::read_to_string(&self.stdout).unwrap_or_default()
+    }
+}
+
+fn binary(name: &str) -> PathBuf {
+    let controller = PathBuf::from(env!("CARGO_BIN_EXE_ro-controller"));
+    controller.with_file_name(name)
+}
+
+/// Builds `ro-worker` once: tests of this package only get their own binaries.
+fn build_worker() -> PathBuf {
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let status = std::process::Command::new(env!("CARGO"))
+                .args(["build", "-q", "-p", "ro-worker", "--bin", "ro-worker"])
+                .status()
+                .expect("cannot run cargo");
+            assert!(status.success(), "building ro-worker failed");
+            binary("ro-worker")
+        })
+        .clone()
+}
+
+/// A real `ro-worker serve` process.
+pub struct WorkerProcess {
+    pub id: String,
+    pub incarnation: String,
+    pub listen: SocketAddr,
+    child: tokio::process::Child,
+    stdout: PathBuf,
+    stderr: PathBuf,
+}
+
+impl WorkerProcess {
+    pub async fn spawn(
+        config: &std::path::Path,
+        id: &str,
+        listen: SocketAddr,
+        flaky_ok: bool,
+    ) -> Self {
+        static RUN: AtomicU32 = AtomicU32::new(0);
+        let n = RUN.fetch_add(1, Ordering::Relaxed);
+        let stdout = config.with_extension(format!("run{n}.out"));
+        let stderr = config.with_extension(format!("run{n}.err"));
+        let mut command = tokio::process::Command::new(build_worker());
+        command
+            .args(["serve", "--config"])
+            .arg(config)
+            .env("RUST_LOG", "info")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(std::fs::File::create(&stdout).unwrap())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .kill_on_drop(true);
+        for (name, value) in secret_env(flaky_ok) {
+            command.env(name, value);
+        }
+        let child = command.spawn().expect("cannot spawn ro-worker");
+        let mut incarnation = None;
+        let ok = wait_until(Duration::from_secs(30), || {
+            let text = std::fs::read_to_string(&stdout).unwrap_or_default();
+            incarnation = text
+                .lines()
+                .find_map(|l| l.split(" incarnation ").nth(1))
+                .and_then(|rest| rest.split_whitespace().next())
+                .map(str::to_owned);
+            std::future::ready(incarnation.is_some())
+        })
+        .await;
+        assert!(
+            ok,
+            "worker {id} did not start\n{}",
+            std::fs::read_to_string(&stderr).unwrap_or_default()
+        );
+        Self { id: id.to_owned(), incarnation: incarnation.unwrap(), listen, child, stdout, stderr }
+    }
+
+    pub fn signal(&self, name: &str) {
+        let pid = self.child.id().expect("worker already exited");
+        let status = std::process::Command::new("kill")
+            .arg(format!("-{name}"))
+            .arg(pid.to_string())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    pub async fn wait_exit(&mut self, deadline: Duration) -> ExitStatus {
+        match tokio::time::timeout(deadline, self.child.wait()).await {
+            Ok(status) => status.unwrap(),
+            Err(_) => {
+                let _ = self.child.kill().await;
+                panic!("worker did not exit within {deadline:?}\n{}", self.stderr());
+            }
+        }
+    }
+
+    /// SIGKILL: no cleanup at all.
+    pub async fn kill(&mut self) {
+        self.signal("KILL");
+        assert!(!self.wait_exit(Duration::from_secs(10)).await.success());
+    }
+
+    pub fn stderr(&self) -> String {
+        std::fs::read_to_string(&self.stderr).unwrap_or_default()
+    }
+
+    pub fn stdout(&self) -> String {
+        std::fs::read_to_string(&self.stdout).unwrap_or_default()
+    }
+}
+
+/// Separate controller and worker processes over one fixture.
+pub struct Cluster {
+    pub controller: ControllerProcess,
+    pub workers: BTreeMap<String, WorkerProcess>,
+    /// Proxies between the controller and proxied workers (partition tests).
+    pub proxies: BTreeMap<String, StoreProxy>,
+    /// Between the controller and the orchestration database.
+    pub store_proxy: StoreProxy,
+    flaky_ok: bool,
+    controller_config: PathBuf,
+    listen: SocketAddr,
+    worker_configs: BTreeMap<String, (PathBuf, SocketAddr)>,
+}
+
+impl Cluster {
+    /// `workers`: `(id, max_active, proxied)`.
+    pub async fn start(fx: &Fixture, workers: &[(&str, usize, bool)]) -> Self {
+        Self::start_with(fx, workers, true).await
+    }
+
+    /// `flaky_ok = false` gives workers a wrong password for `etl-state-flaky`.
+    pub async fn start_with(fx: &Fixture, workers: &[(&str, usize, bool)], flaky_ok: bool) -> Self {
+        let mut roster = Vec::new();
+        let mut proxies = BTreeMap::new();
+        let mut worker_configs = BTreeMap::new();
+        let mut processes = BTreeMap::new();
+        for (id, max_active, proxied) in workers {
+            let listen = free_port();
+            let path = fx.path(id);
+            std::fs::write(&path, worker_toml(id, listen, *max_active)).unwrap();
+            processes
+                .insert((*id).to_owned(), WorkerProcess::spawn(&path, id, listen, flaky_ok).await);
+            worker_configs.insert((*id).to_owned(), (path, listen));
+            let port = if *proxied {
+                let proxy = StoreProxy::start(listen).await;
+                let port = proxy.port;
+                proxies.insert((*id).to_owned(), proxy);
+                port
+            } else {
+                listen.port()
+            };
+            roster.push(((*id).to_owned(), format!("http://127.0.0.1:{port}")));
+        }
+        let listen = free_port();
+        let store_proxy =
+            StoreProxy::start(SocketAddr::from(([127, 0, 0, 1], env().orch_port))).await;
+        let controller_config = fx.path("controller");
+        std::fs::write(
+            &controller_config,
+            config_toml(&fx.orch.name, listen, store_proxy.port, &roster),
+        )
+        .unwrap();
+        let controller = ControllerProcess::spawn(&controller_config, listen, true).await;
+        Self {
+            controller,
+            workers: processes,
+            proxies,
+            store_proxy,
+            flaky_ok,
+            controller_config,
+            listen,
+            worker_configs,
+        }
+    }
+
+    pub fn client(&self) -> Client {
+        self.controller.client.clone()
+    }
+
+    pub fn worker(&mut self, id: &str) -> &mut WorkerProcess {
+        self.workers.get_mut(id).unwrap()
+    }
+
+    /// Starts a new process for `id` on the same endpoint.
+    pub async fn respawn_worker(&mut self, id: &str) -> String {
+        let (path, listen) = self.worker_configs[id].clone();
+        let process = WorkerProcess::spawn(&path, id, listen, self.flaky_ok).await;
+        let incarnation = process.incarnation.clone();
+        self.workers.insert(id.to_owned(), process);
+        incarnation
+    }
+
+    pub async fn kill_controller(&mut self) {
+        self.controller.signal("KILL");
+        assert!(!self.controller.wait_exit(Duration::from_secs(10)).await.success());
+    }
+
+    pub async fn stop_controller(&mut self) {
+        self.controller.signal("TERM");
+        let exit = self.controller.wait_exit(Duration::from_secs(30)).await;
+        assert!(exit.success(), "{}", self.controller.stderr());
+    }
+
+    pub async fn start_controller(&mut self) {
+        self.controller =
+            ControllerProcess::spawn(&self.controller_config, self.listen, true).await;
+    }
+
+    /// Graceful shutdown of everything; returns whether every worker exited cleanly.
+    pub async fn shutdown(mut self) -> bool {
+        self.stop_controller().await;
+        let mut clean = true;
+        for worker in self.workers.values_mut() {
+            worker.signal("TERM");
+            clean &= worker.wait_exit(Duration::from_secs(60)).await.success();
+        }
+        clean
     }
 }

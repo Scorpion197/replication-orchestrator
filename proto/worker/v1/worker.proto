@@ -1,0 +1,172 @@
+// Controller-to-worker management protocol, version 1.
+//
+// Only lifecycle commands and observations cross this boundary; replication
+// data never does. Every request carries `protocol_version`; a worker rejects
+// any version it does not speak with FAILED_PRECONDITION. Domain outcomes are
+// returned in the response; gRPC status codes are reserved for transport,
+// protocol and malformed-request errors (see docs/protocol.md).
+syntax = "proto3";
+
+package replication.worker.v1;
+
+service WorkerService {
+  // Identity, protocol version, capacity and admission state.
+  rpc DescribeWorker(DescribeWorkerRequest) returns (DescribeWorkerResponse);
+  // Complete, bounded inventory of every pipeline this process knows about.
+  rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse);
+  // Requests Running or Stopped for one pipeline at one intent generation.
+  // Idempotent per (assignment, incarnation, generation, intent).
+  rpc ApplyIntent(ApplyIntentRequest) returns (ApplyIntentResponse);
+}
+
+message DescribeWorkerRequest {
+  uint32 protocol_version = 1;
+}
+
+message DescribeWorkerResponse {
+  uint32 protocol_version = 1;
+  string worker_id = 2;
+  // Fresh at every process start; never reused.
+  string incarnation = 3;
+  uint32 active_executions = 4;
+  uint32 max_active_executions = 5;
+  uint32 unconfirmed_tasks = 6;
+  // New starts are refused while draining.
+  bool draining = 7;
+  int64 started_at_ms = 8;
+}
+
+message ListExecutionsRequest {
+  uint32 protocol_version = 1;
+}
+
+message ListExecutionsResponse {
+  string worker_id = 1;
+  string incarnation = 2;
+  // Increases with every snapshot taken by this incarnation.
+  uint64 sequence = 3;
+  // Always true for a successful response: an inventory over the worker's
+  // limit fails with RESOURCE_EXHAUSTED instead of being truncated.
+  bool complete = 4;
+  repeated Execution executions = 5;
+}
+
+enum Intent {
+  INTENT_UNSPECIFIED = 0;
+  INTENT_RUNNING = 1;
+  INTENT_STOPPED = 2;
+}
+
+// The newest intent this incarnation has recognized for a pipeline.
+message Watermark {
+  uint64 generation = 1;
+  Intent intent = 2;
+  // Run admitted for this generation, if any. Replays never admit another.
+  optional uint64 admitted_run = 3;
+}
+
+message Execution {
+  string pipeline_id = 1;
+  string assignment_id = 2;
+  Watermark watermark = 3;
+  optional PipelineStatus status = 4;
+}
+
+enum LifecycleState {
+  LIFECYCLE_STATE_UNSPECIFIED = 0;
+  LIFECYCLE_STATE_PENDING = 1;
+  LIFECYCLE_STATE_STARTING = 2;
+  LIFECYCLE_STATE_RUNNING = 3;
+  LIFECYCLE_STATE_STOPPING = 4;
+  LIFECYCLE_STATE_STOPPED = 5;
+  LIFECYCLE_STATE_FAILED = 6;
+}
+
+message RunInfo {
+  uint64 run_id = 1;
+  uint64 attempt = 2;
+  int64 started_at_ms = 3;
+  optional int64 ready_at_ms = 4;
+  optional int64 ended_at_ms = 5;
+  bool stop_requested = 6;
+  optional uint64 generation = 7;
+}
+
+message ErrorReport {
+  string kind = 1;
+  string message = 2;
+  uint64 run_id = 3;
+  int64 at_ms = 4;
+}
+
+message PipelineStatus {
+  string etl_pipeline_id = 1;
+  LifecycleState state = 2;
+  optional RunInfo run = 3;
+  optional ErrorReport last_error = 4;
+  bool cleanup_confirmed = 5;
+  uint64 version = 6;
+}
+
+// Immutable replication definition. Profiles are names resolved by the
+// worker's own configuration; scopes are where they must resolve to.
+// Credentials never cross this protocol.
+message Definition {
+  string etl_pipeline_id = 1;
+  string publication = 2;
+  string source_profile = 3;
+  string source_scope = 4;
+  string state_profile = 5;
+  string state_scope = 6;
+  string destination_profile = 7;
+  string destination_scope = 8;
+  string destination_namespace = 9;
+  // ETL runtime options, JSON-encoded; unknown fields are rejected.
+  string options_json = 10;
+}
+
+message ApplyIntentRequest {
+  uint32 protocol_version = 1;
+  string pipeline_id = 2;
+  string assignment_id = 3;
+  string worker_id = 4;
+  string incarnation = 5;
+  uint64 generation = 6;
+  Intent intent = 7;
+  // Stable across replays of the same logical command.
+  string command_id = 8;
+  Definition definition = 9;
+}
+
+enum ApplyOutcome {
+  APPLY_OUTCOME_UNSPECIFIED = 0;
+  // Admitted now; completion is observed through ListExecutions.
+  APPLY_OUTCOME_ACCEPTED = 1;
+  // Same command recognized; nothing new was done.
+  APPLY_OUTCOME_ALREADY_APPLIED = 2;
+  // No slot free; the intent is recorded and may be replayed later.
+  APPLY_OUTCOME_CAPACITY_UNAVAILABLE = 3;
+  // A previous run is still stopping; replay once it has stopped.
+  APPLY_OUTCOME_WAITING_FOR_STOP = 4;
+  // Older than the highest generation recognized; no effect.
+  APPLY_OUTCOME_STALE_GENERATION = 5;
+  // Addressed to another worker or incarnation; no effect.
+  APPLY_OUTCOME_WRONG_TARGET = 6;
+  // Conflicts with the known assignment, definition or same-generation intent.
+  APPLY_OUTCOME_CONFLICT = 7;
+  // Cleanup of an earlier run is unconfirmed; starts are blocked.
+  APPLY_OUTCOME_CLEANUP_UNCONFIRMED = 8;
+  // The worker is shutting down and refuses new starts.
+  APPLY_OUTCOME_DRAINING = 9;
+  // The definition cannot be executed here (missing or moved profile).
+  APPLY_OUTCOME_INVALID = 10;
+}
+
+message ApplyIntentResponse {
+  ApplyOutcome outcome = 1;
+  string message = 2;
+  string worker_id = 3;
+  string incarnation = 4;
+  string command_id = 5;
+  optional Execution execution = 6;
+}

@@ -1,0 +1,43 @@
+# Managed worker `worker-a` (`ro-worker serve`). It names no pipelines: they
+# arrive as commands from the controller. Passwords are environment references.
+
+[agent]
+id = "worker-a"
+# Loopback only: the gRPC endpoint has no authentication.
+listen = "127.0.0.1:50061"
+
+[worker]
+max_active_executions = 2
+
+[worker.shutdown]
+stop_grace_period_ms = 20000
+abort_timeout_ms = 5000
+
+[profiles.source.source-local]
+host = "localhost"
+port = 5440
+database = "source_db"
+user = "replicator"
+password = { env = "RO_SOURCE_PASSWORD" }
+
+[profiles.state.etl-state-local]
+host = "localhost"
+port = 5441
+database = "etl_state"
+user = "etl_state"
+password = { env = "RO_STATE_PASSWORD" }
+
+# Same database, its own password reference: the failure test breaks it on purpose.
+[profiles.state.etl-state-alt]
+host = "localhost"
+port = 5441
+database = "etl_state"
+user = "etl_state"
+password = { env = "RO_STATE_ALT_PASSWORD" }
+
+[profiles.destination.clickhouse-local]
+type = "clickhouse"
+url = "http://localhost:8124"
+user = "orchestrator"
+password = { env = "RO_CLICKHOUSE_PASSWORD" }
+engine = "replacing_merge_tree"
