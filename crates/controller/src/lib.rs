@@ -5,6 +5,7 @@ pub mod fleet;
 pub mod plane;
 pub mod profiles;
 pub mod reconciler;
+pub mod scheduling;
 pub mod service;
 
 pub use config::{AppConfig, ControllerSettings, RosterEntry};

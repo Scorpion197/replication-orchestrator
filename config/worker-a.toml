@@ -20,6 +20,8 @@ database = "source_db"
 user = "replicator"
 password = { env = "RO_SOURCE_PASSWORD" }
 
+# No source-west profile: worker-a replicates from pg-east only.
+
 [profiles.state.etl-state-local]
 host = "localhost"
 port = 5441

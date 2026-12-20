@@ -1,8 +1,82 @@
-# Decision record (Milestones 1-3)
+# Decision record (Milestones 1-4)
 
-Short records of decisions and trade-offs. The first section answers the M3
-design questions (milestone3.md §15), followed by the M2 (§14) and M1 (§7)
-answers.
+Short records of decisions and trade-offs. The first section answers the M4
+design questions (milestone4.md §15), followed by the M3 (§15), M2 (§14) and
+M1 (§7) answers.
+
+## Answers to M4 spec §15
+
+1. **Capacity without double counting.**
+   - A worker's usage is the number of durable execution reservations on it, nothing else.
+   - A live run that has a reservation counts once, through the reservation.
+   - A live run without one is not counted as free or used: it marks the worker inconsistent and blocks new admissions there (`ro_scheduler::accounting`).
+   - The effective limit is `min(configured max_executions, freshly reported limit)`. No fresh report gives 0.
+2. **Linearization points.**
+   - Binding plus source and execution reservations of an automatic placement: the `place` transaction commit.
+   - Manual binding plus source reservation: the `assign` transaction commit.
+   - Execution reservation of a bound pipeline: the `admit` transaction commit.
+   - Release: the conditional `DELETE` in `release_execution`.
+3. **No overcommit of the last source unit.**
+   - Every allocator first locks the cluster's `source_budgets` row, then the worker's `worker_budgets` row, then the pipeline row (`FOR UPDATE`), always in that order.
+   - Sums are recomputed after the locks, so read committed is enough: a second transaction waits on the budget row and then sees the first one's rows.
+   - Primary keys make a second binding or reservation for one pipeline impossible.
+   - Tested on real PostgreSQL by `m4_c01`..`m4_c04`.
+4. **M3 ambiguous dispatches on migration.**
+   - Migration 0003 gives every bound pipeline that wants to run, or has any dispatch row, one execution reservation for its authorized incarnation (origin `migrated`).
+   - That over-reserves rather than under-reserves. The normal release path frees it once a fresh, ordered observation proves nothing runs.
+   - Legacy pipelines have no resource declaration, so they cannot be admitted until `PUT /v1/pipelines/{id}/resources` (`m4_c24`, `m4_c25`).
+5. **Projected-utilization scoring.**
+   - Choose the lowest `(reserved + 1) / limit`, compared exactly by cross-multiplication, with ties broken by worker id.
+   - This spreads load, so one worker failure affects few pipelines, and workers with different limits fill proportionally.
+   - Bin packing would be better when idle workers cost money and can be scaled down. Not a goal here.
+6. **Canonical source identity.**
+   - It is declared, not detected: `[source_clusters.<id>]` lists the source profiles that reach it.
+   - A profile may belong to one cluster only (config validation).
+   - Two clusters that are really the same server are not detected; that is an operator error.
+   - The cluster is stored on the pipeline. If the mapping later changes, starts are withheld (`source_mapping_changed`).
+7. **Conservative slot demand.**
+   - `1 apply + min(tables, max_table_sync_workers)`, with the pinned ETL default of 4 sync workers when unset. Alternatively an explicit `slot_demand`.
+   - The pinned ETL revision uses one apply slot, plus one table-sync slot per table being copied, at most `max_table_sync_workers` at once.
+   - It becomes wrong if tables are added to the publication later, if ETL changes its slot usage, or if slots leak (for example a crash during table sync). It is a planning bound, not a measurement.
+8. **Source quota survives a stop; execution capacity does not.**
+   - A stopped pipeline keeps its apply slot on the source, and that slot retains WAL. Restarting may need table-sync slots again.
+   - Worker capacity is only a running task, gone once cleanup is confirmed.
+9. **A timed-out start cannot use a released unit.**
+   - Release requires a fresh observation of the authorized incarnation showing, in order, either the stop recognized at the current generation, or no execution and no dispatch to that incarnation.
+   - If anything was dispatched, the M3 stop barrier (a recorded `Stopped` watermark) must be seen first. A delayed older start then gets `StaleGeneration`.
+   - A start also needs a reservation at commit time (`record_dispatch`).
+10. **Bounded scans without hiding work.**
+    - Each pass looks at `scan_limit` entries from a cursor that rotates across the FIFO queue, skipping entries that do not fit.
+    - Every entry is evaluated within `ceil(queue / scan_limit)` passes (`m4_c22`).
+    - At most `max_placements_per_pass` are committed per pass.
+11. **Manual bind racing automatic placement, or stop during placement.**
+    - Both take the pipeline row lock and require "unbound": exactly one wins, and the loser gets a rejection (`m4_c03`).
+    - `place` also requires desired running at the decided generation, so a stop committed first makes the decision stale (`m4_c05`).
+    - If the placement committed first, the binding stays and the reservation is released only through the normal safe path (`m4_c06`).
+12. **Stale capacity between selection and dispatch.**
+    - The snapshot is advisory. The transaction rechecks the budgets and the authorized incarnation.
+    - The worker still enforces its own admission. A `CapacityUnavailable` answer keeps the binding and reservation and is retried with the same command.
+    - A replaced process gets nothing until recovery (`m4_c16`).
+13. **Recovery after a controller restart.**
+    - Bindings, reservations and queue positions are all durable. Nothing is rebuilt from memory (`m4_c13`, `m4_c23`, E06).
+    - A missing or stale inventory releases nothing: release needs a fresh, verified one (`m4_c14`).
+14. **Why a heartbeat failure is not enough to reassign.**
+    - Silence does not prove the process stopped. It may still hold the slot and write to the destination.
+    - M5 needs a handover contract first: slot ownership transfer, a barrier on old commands, verified cleanup, and ETL state ownership.
+15. **Measurements that would justify a richer policy.**
+    - Per-pipeline WAL lag and decoding CPU on the source, worker memory and CPU per pipeline, and table-sync durations.
+    - Observed slot counts versus declared demand.
+    - Until those exist, count, profile and slot-quota constraints are what is known.
+
+## Other decisions (M4)
+
+- **The policy is a pure crate (`ro-scheduler`).** No I/O, no clock: tests and the benchmark call it directly.
+- **Resources stay out of `PipelineDefinition`.** The worker protocol and definition equality are unchanged. A declaration is stored next to it and set once.
+- **One unit per execution.** No invented CPU or memory weights.
+- **Budgets come from configuration.** They are synchronized into the store at startup, with a revision hash. No hot reload.
+- **Lowered budgets never evict.** They block new allocations only; existing bindings keep their quota and can restart (`m4_c19`, `m4_c20`).
+- **Waiting reasons are kept in memory.** They are recomputed every pass. Only intent, bindings, reservations and queue positions are durable.
+- **Manual binding of an unobserved worker is allowed.** Only the roster's declared capability lists are checked then; the worker checks its profiles again before it runs anything.
 
 ## Answers to M3 spec §15
 

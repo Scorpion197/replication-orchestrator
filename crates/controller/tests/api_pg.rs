@@ -24,6 +24,7 @@ fn body(id: &str) -> serde_json::Value {
         "destination_profile": "clickhouse-local",
         "destination_namespace": format!("d_{}", id.replace('-', "_")),
         "state_profile": "etl-state-local",
+        "slot_demand": 1,
     })
 }
 
@@ -51,6 +52,8 @@ impl App {
     ) -> (ControlPlane<S, Remote>, Client) {
         let roster = roster(&["worker-a", "worker-b"]);
         let controller = controller_with(store, &roster, &self.remotes);
+        // As at startup: budgets are in the store before the API serves.
+        let _ = controller.store.sync_budgets(&controller.placement.budgets).await;
         let plane = ControlPlane::start(
             controller,
             PlaneOptions { listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))), reconcile },
@@ -299,5 +302,6 @@ fn pipe(id: &str) -> support::Pipe {
         table: String::new(),
         publication: String::new(),
         ch_db: String::new(),
+        west: false,
     }
 }

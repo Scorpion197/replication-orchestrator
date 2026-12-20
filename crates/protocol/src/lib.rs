@@ -49,6 +49,15 @@ pub struct WorkerInfo {
     pub unconfirmed_tasks: usize,
     pub draining: bool,
     pub started_at: SystemTime,
+    pub profiles: WorkerProfiles,
+}
+
+/// Profile names a worker can resolve. Names only, never secrets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerProfiles {
+    pub source: std::collections::BTreeSet<String>,
+    pub destination: std::collections::BTreeSet<String>,
+    pub state: std::collections::BTreeSet<String>,
 }
 
 /// The newest intent a worker incarnation has recognized for a pipeline.

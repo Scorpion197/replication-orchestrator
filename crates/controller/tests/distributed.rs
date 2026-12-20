@@ -66,7 +66,10 @@ async fn c03_binding_replay_is_idempotent_and_reassignment_rejected() {
 
 #[tokio::test]
 async fn c04_unassigned_running_pipeline_waits_without_remote_start() {
-    let h = Harness::new(&["worker-a"], 2);
+    let mut h = Harness::new(&["worker-a"], 2);
+    // No worker may resolve the source profile: nothing can be placed.
+    h.roster[0].sources = Some(Vec::new());
+    h.restart_controller();
     let id = h.create("orders").await;
     h.desire(&id, DesiredState::Running).await;
     for _ in 0..3 {
@@ -74,7 +77,9 @@ async fn c04_unassigned_running_pipeline_waits_without_remote_start() {
     }
     let view = h.view(&id).await;
     assert_eq!(view.condition, Condition::WaitingForAssignment);
-    assert_eq!(view.observed_state, ObservedState::Stopped);
+    assert_eq!(view.reason, "incompatible_profiles");
+    assert_eq!(view.observed_state, ObservedState::Pending);
+    assert!(view.assignment.is_none());
     assert_eq!(h.remote("worker-a").applies(), 0);
     assert_eq!(h.started("worker-a"), 0);
 }
@@ -115,6 +120,17 @@ async fn c06_dispatch_persisted_then_crash_before_or_after_delivery() {
         command_id: command_id.clone(),
         dispatched_at: chrono::Utc::now(),
     };
+    // M4: a start is recorded only with the binding's execution unit reserved.
+    assert!(!h.store.record_dispatch(&id, &assignment, &dispatch).await.unwrap());
+    let admission = ro_store::Admission {
+        pipeline_id: id.clone(),
+        assignment_id: assignment.clone(),
+        worker_id: "worker-a".into(),
+        incarnation: dispatch.incarnation.clone(),
+        generation,
+        reported_limit: 2,
+    };
+    assert_eq!(h.store.admit(&admission).await.unwrap(), ro_store::AdmitOutcome::Reserved);
     assert!(h.store.record_dispatch(&id, &assignment, &dispatch).await.unwrap());
     h.restart_controller();
     h.converge(&id, |v| v.observed_state == ObservedState::Running).await;
@@ -489,6 +505,10 @@ async fn c19_endpoint_answering_as_another_worker_gets_no_commands() {
     h.roster.push(ro_controller::RosterEntry {
         id: "worker-b".into(),
         endpoint: "http://worker-a.test:50052".into(),
+        max_executions: 100,
+        sources: None,
+        destinations: None,
+        states: None,
     });
     h.restart_controller();
     let id = h.bound("orders", "worker-b").await;

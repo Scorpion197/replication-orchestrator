@@ -18,11 +18,13 @@ use ro_common::{
 };
 use ro_controller::{
     ControllerSettings, CreatePipeline, Fleet, Profiles, RosterEntry,
+    config::{SchedulerSettings, SourceCluster},
+    scheduling::PlacementConfig,
     service::{Controller, PipelineView},
 };
 use ro_protocol::{ApplyResult, CallError, IntentCommand, Inventory, WorkerApi, WorkerInfo};
 use ro_replication::fake::{FakeRun, FakeRuns, FakeRuntime};
-use ro_store::{DesiredState, mem::MemStore};
+use ro_store::{Budgets, DesiredState, mem::MemStore};
 use ro_worker::{Agent, AgentSettings, PipelineManager};
 use tokio_util::sync::CancellationToken;
 
@@ -61,6 +63,9 @@ pub fn request(id: &str) -> CreatePipeline {
         destination_namespace: format!("demo_{id}"),
         state_profile: "etl-state-local".into(),
         options: None,
+        slot_demand: Some(1),
+        tables: None,
+        source_cluster_id: None,
     }
 }
 
@@ -251,7 +256,14 @@ pub fn settings() -> ControllerSettings {
 
 pub fn roster(ids: &[&str]) -> Vec<RosterEntry> {
     ids.iter()
-        .map(|id| RosterEntry { id: (*id).into(), endpoint: format!("http://{id}.test:50051") })
+        .map(|id| RosterEntry {
+            id: (*id).into(),
+            endpoint: format!("http://{id}.test:50051"),
+            max_executions: 100,
+            sources: None,
+            destinations: None,
+            states: None,
+        })
         .collect()
 }
 
@@ -261,6 +273,10 @@ pub struct Harness {
     pub roster: Vec<RosterEntry>,
     pub ctl: Arc<Ctl>,
     pub cancel: CancellationToken,
+    /// Budget of `pg-east`; applied by `restart_controller`.
+    pub source_budget: u32,
+    pub scheduler: SchedulerSettings,
+    cursor: Mutex<usize>,
 }
 
 impl Harness {
@@ -273,12 +289,34 @@ impl Harness {
         let roster = roster(workers);
         let store = MemStore::new();
         let ctl = controller(&store, &roster, &remotes);
-        Self { store, remotes, roster, ctl, cancel: CancellationToken::new() }
+        store.set_budgets(&ctl.placement.budgets);
+        Self {
+            store,
+            remotes,
+            roster,
+            ctl,
+            cancel: CancellationToken::new(),
+            source_budget: 1_000,
+            scheduler: SchedulerSettings::default(),
+            cursor: Mutex::new(0),
+        }
     }
 
-    /// A new controller instance over the same store and workers.
+    /// A new controller instance over the same store and workers, with the
+    /// current roster, budget and scheduler settings (synchronized, as at startup).
     pub fn restart_controller(&mut self) {
-        self.ctl = controller(&self.store, &self.roster, &self.remotes);
+        let mut placement = placement(&self.roster, self.source_budget);
+        placement.scheduler = self.scheduler.clone();
+        self.ctl = build(self.store.clone(), &self.roster, &self.remotes, placement);
+        self.store.set_budgets(&self.ctl.placement.budgets);
+    }
+
+    /// One scheduling pass over unbound running intents.
+    pub async fn schedule(&self) -> usize {
+        let mut cursor = *self.cursor.lock().unwrap();
+        let placed = ro_controller::scheduling::pass(&self.ctl, &mut cursor).await.unwrap();
+        *self.cursor.lock().unwrap() = cursor;
+        placed
     }
 
     pub fn remote(&self, worker: &str) -> &Remote {
@@ -334,6 +372,9 @@ impl Harness {
     pub async fn step(&self) {
         for worker in self.remotes.keys() {
             self.poll(worker).await;
+        }
+        self.schedule().await;
+        for worker in self.remotes.keys() {
             self.pass(worker).await;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -394,6 +435,15 @@ pub fn controller_with<S: ro_store::Catalog>(
     roster: &[RosterEntry],
     remotes: &BTreeMap<String, Remote>,
 ) -> Arc<Controller<S, Remote>> {
+    build(store, roster, remotes, placement(roster, 1_000))
+}
+
+fn build<S: ro_store::Catalog>(
+    store: S,
+    roster: &[RosterEntry],
+    remotes: &BTreeMap<String, Remote>,
+    placement: PlacementConfig,
+) -> Arc<Controller<S, Remote>> {
     let settings = settings();
     let fleet = Fleet::new(roster, &settings, |entry| {
         // A roster entry may point at another worker's endpoint (identity tests).
@@ -401,10 +451,32 @@ pub fn controller_with<S: ro_store::Catalog>(
         remotes[target].clone()
     });
     let defaults = RuntimeOptions { shutdown_drain_timeout_ms: Some(100), ..Default::default() };
-    Arc::new(Controller::new(
-        store,
-        fleet,
-        Arc::new(Profiles::new(profiles_config(), defaults)),
-        settings,
-    ))
+    Arc::new(
+        Controller::new(
+            store,
+            fleet,
+            Arc::new(Profiles::new(profiles_config(), defaults)),
+            settings,
+        )
+        .with_placement(placement),
+    )
+}
+
+/// One cluster, `pg-east`, holding `source-local`.
+pub fn placement(roster: &[RosterEntry], budget: u32) -> PlacementConfig {
+    let clusters = BTreeMap::from([(
+        "pg-east".to_owned(),
+        SourceCluster { managed_slot_budget: budget, profiles: vec!["source-local".into()] },
+    )]);
+    let budgets = Budgets {
+        revision: "test".into(),
+        sources: clusters.iter().map(|(id, c)| (id.clone(), c.managed_slot_budget)).collect(),
+        workers: roster.iter().map(|w| (w.id.clone(), w.max_executions)).collect(),
+    };
+    PlacementConfig {
+        clusters,
+        roster: roster.iter().map(|w| (w.id.clone(), w.clone())).collect(),
+        budgets,
+        scheduler: SchedulerSettings::default(),
+    }
 }

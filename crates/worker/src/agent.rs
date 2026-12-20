@@ -7,7 +7,7 @@ use std::{
 use ro_common::{LifecycleState, PipelineDefinition, PipelineId, ProfilesConfig};
 use ro_protocol::{
     ApplyOutcome, ApplyResult, CallError, Execution, Intent, IntentCommand, Inventory,
-    PROTOCOL_VERSION, Watermark, WorkerApi, WorkerInfo,
+    PROTOCOL_VERSION, Watermark, WorkerApi, WorkerInfo, WorkerProfiles,
 };
 use ro_replication::ReplicationRuntime;
 use tracing::{info, warn};
@@ -115,6 +115,11 @@ impl<R: ReplicationRuntime> Agent<R> {
             unconfirmed_tasks: status.unconfirmed_tasks,
             draining: draining || status.shutting_down,
             started_at: self.inner.started_at,
+            profiles: WorkerProfiles {
+                source: self.inner.profiles.source.keys().cloned().collect(),
+                destination: self.inner.profiles.destination.keys().cloned().collect(),
+                state: self.inner.profiles.state.keys().cloned().collect(),
+            },
         }
     }
 

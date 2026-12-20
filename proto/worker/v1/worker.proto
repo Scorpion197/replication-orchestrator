@@ -34,6 +34,11 @@ message DescribeWorkerResponse {
   // New starts are refused while draining.
   bool draining = 7;
   int64 started_at_ms = 8;
+  // Profile names this worker can resolve (M4 placement capabilities).
+  // Names only: never endpoints or credentials.
+  repeated string source_profiles = 9;
+  repeated string destination_profiles = 10;
+  repeated string state_profiles = 11;
 }
 
 message ListExecutionsRequest {

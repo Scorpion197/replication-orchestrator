@@ -1,4 +1,4 @@
-# Guarantees and limitations (Milestones 1-3)
+# Guarantees and limitations (Milestones 1-4)
 
 This lists what the worker and the control plane guarantee, how each
 guarantee is tested, and what is explicitly not guaranteed. A claim belongs
@@ -8,6 +8,46 @@ Test ids: `UT-*` (M2) are in `crates/controller/tests/reconcile.rs`, `DB-01..06`
 in `crates/store/tests/pg.rs`, `DB-07..10` in
 `crates/controller/tests/api_pg.rs`, and `IT-*` (M2) in
 `crates/controller/tests/e2e.rs`. M1 ids refer to `crates/worker/tests`.
+
+## Placement and admission (M4)
+
+Test ids:
+- `S*`: `crates/scheduler/src/tests.rs` (pure policy).
+- `m4_c01`..`m4_c06`, `m4_c24`, `m4_c25`: `crates/store/tests/pg.rs` (real PostgreSQL).
+- `m4_c05`..`m4_c23`: `crates/controller/tests/placement.rs` (in-process workers).
+- `E01`..`E10`: `crates/controller/tests/e2e_m4.rs` (real controller, workers and ETL; two source clusters).
+
+### Guaranteed (and tested)
+
+| Invariant | Evidence |
+| --- | --- |
+| Placement is deterministic, whatever the input order | S02, S14 |
+| A new allocation never exceeds a worker's effective limit or a source budget, even under concurrent transactions | S07, S08, m4_c01, m4_c02 |
+| At most one binding and one source reservation per pipeline; manual and automatic binding cannot both win | m4_c03, m4_c04 |
+| An automatic binding is committed together with its source and execution reservations | m4_c01, m4_c12 |
+| A stop committed before the placement commit makes the decision stale | m4_c05 (store, controller) |
+| No start is recorded or sent without a matching execution reservation | DB07, c06 |
+| An execution unit is released only on fresh, ordered evidence; never on silence, timeout or desired state alone | m4_c06, m4_c07, m4_c14, assess unit tests |
+| A stale release cannot remove a newer admission | m4_c05 (store), m4_c08 |
+| A stopped or failed binding keeps its source quota | m4_c06, m4_c10, E03, E04, E10 |
+| A bound pipeline waits on its own worker; it is never relocated | m4_c09, m4_c16 |
+| Lowered budgets keep existing reservations, block new ones and still allow stops and re-admission | m4_c06 (store), m4_c19, m4_c20 |
+| Raised budgets admit waiting work without a new start request | m4_c21 |
+| A blocked queue prefix does not hide later feasible work | m4_c22 |
+| Queue order and reservations survive repeated requests and controller restarts | m4_c23, E06 |
+| A live execution without a reservation blocks new admissions on that worker | S13, untracked-execution test |
+| A populated M3 catalog migrates with its bindings, dispatches and intent; ambiguous dispatches keep a unit | m4_c24 |
+| Undeclared or unmapped pipelines fail closed for new starts only | m4_c25, assess unit tests |
+| Separate source clusters do not block each other; workers without a profile are never chosen | S06, S10, E02/E04/E05 |
+
+### Not guaranteed
+
+- **Budgets are logical.** A slot unit is a planning quota, not an observed slot. ETL can still fail on a source that has no free slots or connections.
+- **Slot demand is declared.** Adding tables to a publication later is not detected.
+- **Source identity is declared.** Two clusters configured for the same server are not detected.
+- **FIFO with skip is best effort.** A large request can wait forever while smaller ones use the quota. Reservations are never revoked by age.
+- **No relocation.** A pipeline bound to a dead worker waits for recovery of that worker (M5).
+- **Budgets change at controller start only.** There is no hot reload.
 
 ## Distributed execution (M3)
 

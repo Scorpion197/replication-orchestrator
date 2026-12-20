@@ -18,6 +18,16 @@ pub struct CreatePipeline {
     pub state_profile: String,
     #[serde(default)]
     pub options: Option<RuntimeOptions>,
+    /// Declared logical slot units. Exactly one of `slot_demand` and `tables`.
+    #[serde(default)]
+    pub slot_demand: Option<u32>,
+    /// Tables in the publication: demand is one apply slot plus the table-sync
+    /// slots that can exist at once.
+    #[serde(default)]
+    pub tables: Option<u32>,
+    /// Optional check: must match the cluster the source profile maps to.
+    #[serde(default)]
+    pub source_cluster_id: Option<String>,
 }
 
 /// Validates new definitions against the controller's copy of the profiles.
@@ -171,6 +181,9 @@ pub(crate) mod tests {
             destination_namespace: format!("demo_{}", id.replace('-', "_")),
             state_profile: "etl-state-local".into(),
             options: None,
+            slot_demand: Some(2),
+            tables: None,
+            source_cluster_id: None,
         }
     }
 

@@ -122,6 +122,7 @@ mod tests {
                 unconfirmed_tasks: 0,
                 draining: false,
                 started_at: SystemTime::now(),
+                profiles: Default::default(),
             })
         }
         async fn inventory(&self) -> Result<Inventory, CallError> {

@@ -2269,6 +2269,7 @@ dependencies = [
  "ro-common",
  "ro-protocol",
  "ro-replication",
+ "ro-scheduler",
  "ro-store",
  "ro-worker",
  "serde",
@@ -2315,6 +2316,13 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "ro-scheduler"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

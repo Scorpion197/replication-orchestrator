@@ -1,4 +1,4 @@
-# Local development / integration-test infrastructure (Milestones 1-3).
+# Local development / integration-test infrastructure (Milestones 1-4).
 #
 # Every credential in this file is a throwaway development value; never reuse
 # them outside a local machine. Image versions are pinned to ones exercised by
@@ -23,6 +23,34 @@ services:
     # Local-test settings. wal_sender_timeout is lowered (upstream does the same
     # in its own stack) so a killed worker's slot is released quickly; ETL's
     # default retry window (8 x 10s) stays well above it.
+    command: >
+      postgres
+      -c wal_level=logical
+      -c max_replication_slots=64
+      -c max_wal_senders=64
+      -c wal_sender_timeout=10s
+      -c max_slot_wal_keep_size=2GB
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d source_db"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Second, independent source cluster (M4): its own slot budget. Same
+  # initialisation as source-postgres.
+  source-west:
+    image: postgres:18.1
+    init: true
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres-dev-password
+      POSTGRES_DB: postgres
+    ports:
+      - "${RO_WEST_PG_PORT:-5443}:5432"
+    shm_size: 256mb
+    volumes:
+      - source_west_pg_data:/var/lib/postgresql
+      - ./infra/source-postgres:/docker-entrypoint-initdb.d:ro
     command: >
       postgres
       -c wal_level=logical
@@ -112,6 +140,7 @@ services:
 
 volumes:
   source_pg_data:
+  source_west_pg_data:
   state_pg_data:
   clickhouse_data:
   orchestration_pg_data:

@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 ro-common = { workspace = true }
 ro-protocol = { workspace = true }
+ro-scheduler = { workspace = true }
 # Only for the administrative `prepare-source` command; pipelines execute on workers.
 ro-replication = { workspace = true }
 ro-store = { workspace = true }

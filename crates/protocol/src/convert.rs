@@ -7,7 +7,7 @@ use ro_common::{
 
 use crate::{
     ApplyOutcome, ApplyResult, Execution, Intent, IntentCommand, Inventory, PROTOCOL_VERSION,
-    Watermark, WorkerInfo, pb,
+    Watermark, WorkerInfo, WorkerProfiles, pb,
 };
 
 /// Why a message could not be decoded.
@@ -104,6 +104,9 @@ pub(crate) fn info_to_pb(info: &WorkerInfo) -> pb::DescribeWorkerResponse {
         unconfirmed_tasks: count(info.unconfirmed_tasks),
         draining: info.draining,
         started_at_ms: ms(info.started_at),
+        source_profiles: info.profiles.source.iter().cloned().collect(),
+        destination_profiles: info.profiles.destination.iter().cloned().collect(),
+        state_profiles: info.profiles.state.iter().cloned().collect(),
     }
 }
 
@@ -120,6 +123,11 @@ pub(crate) fn info_from_pb(m: pb::DescribeWorkerResponse) -> Result<WorkerInfo, 
         unconfirmed_tasks: m.unconfirmed_tasks as usize,
         draining: m.draining,
         started_at: time(m.started_at_ms),
+        profiles: WorkerProfiles {
+            source: m.source_profiles.into_iter().collect(),
+            destination: m.destination_profiles.into_iter().collect(),
+            state: m.state_profiles.into_iter().collect(),
+        },
     })
 }
 

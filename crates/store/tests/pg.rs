@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use futures_util::future::join_all;
 use ro_common::{EtlPipelineId, PipelineId, RuntimeOptions, Secret};
 use ro_store::{
+    Admission, AdmitOutcome, AllocationRejection, AssignRejection, AssignmentOrigin, Budgets,
     Catalog, Created, DesiredState, FailureMarker, IdentityConflict, PgStore, PipelineDefinition,
-    RetryRejection, StoreError, StoreSettings,
+    PlaceOutcome, Placement, Resources, RetryRejection, StoreError, StoreSettings,
 };
 use sqlx::{Connection, Executor, PgConnection};
 
@@ -92,6 +93,56 @@ fn definition(id: &str) -> PipelineDefinition {
     }
 }
 
+fn resources(demand: u32) -> Resources {
+    Resources {
+        source_cluster_id: "pg-east".into(),
+        slot_demand: demand,
+        basis: format!("declared slot demand {demand}"),
+    }
+}
+
+fn budgets(source: u32, workers: &[(&str, u32)]) -> Budgets {
+    Budgets {
+        revision: "test".into(),
+        sources: [("pg-east".to_owned(), source)].into(),
+        workers: workers.iter().map(|(w, l)| ((*w).to_owned(), *l)).collect(),
+    }
+}
+
+fn placement(id: &str, generation: u64, worker: &str) -> Placement {
+    Placement {
+        pipeline_id: PipelineId::new(id).unwrap(),
+        expected_generation: generation,
+        worker_id: worker.into(),
+        assignment_id: format!("{id}-{worker}"),
+        incarnation: format!("{worker}-inc"),
+        reported_limit: 100,
+        decision: serde_json::json!({ "worker": worker }),
+    }
+}
+
+/// Creates `n` running, unassigned pipelines and authorizes `workers`.
+async fn running_queue(s: &PgStore, n: usize, demand: u32, workers: &[&str]) -> Vec<u64> {
+    for w in workers {
+        s.authorize_worker(w, &format!("{w}-inc")).await.unwrap();
+    }
+    let mut generations = Vec::new();
+    for i in 0..n {
+        let id = format!("p{i}");
+        s.create(definition(&id), Some(resources(demand))).await.unwrap();
+        let id = PipelineId::new(&id).unwrap();
+        let change = s.set_desired(&id, DesiredState::Running).await.unwrap();
+        generations.push(change.record.generation);
+    }
+    generations
+}
+
+async fn count(db: &TestDb, sql: &str) -> i64 {
+    let url = format!("postgres://postgres:{ADMIN_PASSWORD}@localhost:{}/{}", port(), db.name);
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned())).fetch_one(&mut conn).await.unwrap()
+}
+
 fn marker(generation: u64, run: &str) -> FailureMarker {
     FailureMarker {
         generation,
@@ -113,7 +164,7 @@ async fn db01_migrations_are_versioned_and_reapplicable() {
     again.close().await;
 
     let id = PipelineId::new("orders").unwrap();
-    db.store.create(definition("orders")).await.unwrap();
+    db.store.create(definition("orders"), Some(resources(2))).await.unwrap();
     // The schema itself refuses definition changes and generation regressions.
     assert!(
         db.sql("UPDATE pipelines SET publication = 'other' WHERE id = 'orders'").await.is_err()
@@ -139,7 +190,7 @@ async fn db02_concurrent_create_with_same_id() {
         let store = db.store.clone();
         let mut d = definition("orders");
         d.publication = publication(i);
-        async move { (i, store.create(d).await) }
+        async move { (i, store.create(d, Some(resources(2))).await) }
     }))
     .await;
     let new = results.iter().filter(|(_, r)| matches!(r, Ok(Created::New(_)))).count();
@@ -185,13 +236,13 @@ async fn db03_conflicting_identities_are_rejected_by_the_database() {
             IdentityConflict::DestinationTarget,
         ),
     ];
-    db.store.create(definition("base")).await.unwrap();
+    db.store.create(definition("base"), Some(resources(2))).await.unwrap();
     for (name, mutate, expected) in cases {
         let results = join_all((0..8).map(|i| {
             let store = db.store.clone();
             let mut d = definition(&format!("{name}-{i}"));
             mutate(&mut d);
-            async move { store.create(d).await }
+            async move { store.create(d, Some(resources(2))).await }
         }))
         .await;
         for result in results {
@@ -202,7 +253,7 @@ async fn db03_conflicting_identities_are_rejected_by_the_database() {
         }
     }
     // Same source, different ETL identities and namespaces is allowed.
-    db.store.create(definition("independent")).await.unwrap();
+    db.store.create(definition("independent"), Some(resources(2))).await.unwrap();
     assert_eq!(db.store.list().await.unwrap().len(), 2);
     db.drop_db().await;
 }
@@ -212,7 +263,7 @@ async fn db03_conflicting_identities_are_rejected_by_the_database() {
 async fn db04_intent_writes_are_atomic_and_monotonic() {
     let db = TestDb::new().await;
     let id = PipelineId::new("orders").unwrap();
-    db.store.create(definition("orders")).await.unwrap();
+    db.store.create(definition("orders"), Some(resources(2))).await.unwrap();
 
     let repeat = db.store.set_desired(&id, DesiredState::Stopped).await.unwrap();
     assert!(!repeat.changed);
@@ -243,7 +294,7 @@ async fn db04_intent_writes_are_atomic_and_monotonic() {
 async fn db05_stale_failure_writes_are_rejected() {
     let db = TestDb::new().await;
     let id = PipelineId::new("orders").unwrap();
-    db.store.create(definition("orders")).await.unwrap();
+    db.store.create(definition("orders"), Some(resources(2))).await.unwrap();
     let running = db.store.set_desired(&id, DesiredState::Running).await.unwrap().record.generation;
 
     // Not current: generation 1 was a stopped intent.
@@ -269,7 +320,7 @@ async fn db05_stale_failure_writes_are_rejected() {
 async fn db06_concurrent_retries_accept_one_generation() {
     let db = TestDb::new().await;
     let id = PipelineId::new("orders").unwrap();
-    db.store.create(definition("orders")).await.unwrap();
+    db.store.create(definition("orders"), Some(resources(2))).await.unwrap();
     assert!(matches!(
         db.store.retry(&id, 1).await,
         Err(StoreError::RetryRejected(RetryRejection::NotDesiredRunning))
@@ -382,7 +433,8 @@ async fn db07_bindings_dispatches_and_recovery_are_conditional() {
     let db = TestDb::new().await;
     let s = &db.store;
     let id = PipelineId::new("orders").unwrap();
-    s.create(definition("orders")).await.unwrap();
+    s.sync_budgets(&budgets(4, &[("worker-a", 2), ("worker-b", 2)])).await.unwrap();
+    s.create(definition("orders"), Some(resources(2))).await.unwrap();
 
     // Concurrent bindings to different workers: exactly one wins.
     let results =
@@ -412,6 +464,20 @@ async fn db07_bindings_dispatches_and_recovery_are_conditional() {
         dispatched_at: chrono::Utc::now(),
     };
     let g = change.record.generation;
+    assert!(
+        !s.record_dispatch(&id, &bound.assignment_id, &dispatch("inc-1", g)).await.unwrap(),
+        "no start without an execution reservation"
+    );
+    let admission = Admission {
+        pipeline_id: id.clone(),
+        assignment_id: bound.assignment_id.clone(),
+        worker_id: w.clone(),
+        incarnation: "inc-1".into(),
+        generation: g,
+        reported_limit: 4,
+    };
+    assert_eq!(s.admit(&admission).await.unwrap(), AdmitOutcome::Reserved);
+    assert_eq!(s.admit(&admission).await.unwrap(), AdmitOutcome::AlreadyReserved);
     assert!(s.record_dispatch(&id, &bound.assignment_id, &dispatch("inc-1", g)).await.unwrap());
     assert!(
         !s.record_dispatch(&id, &bound.assignment_id, &dispatch("inc-1", g - 1)).await.unwrap()
@@ -442,6 +508,307 @@ async fn db07_bindings_dispatches_and_recovery_are_conditional() {
     let (_, changed) = s.recover_worker(&recovery("inc-1")).await.unwrap();
     assert!(!changed, "identical replay");
     let kept = s.get(&id).await.unwrap();
+    assert_eq!(kept.execution_reservation.as_ref().unwrap().incarnation, "inc-2", "carried over");
     assert_eq!((kept.generation, kept.assignment.unwrap().assignment_id), (g, bound.assignment_id));
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m4_c01_concurrent_placements_claim_the_last_worker_units() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    s.sync_budgets(&budgets(100, &[("worker-a", 2)])).await.unwrap();
+    let generations = running_queue(s, 8, 1, &["worker-a"]).await;
+    let results = join_all(generations.iter().enumerate().map(|(i, g)| {
+        let s = s.clone();
+        let p = placement(&format!("p{i}"), *g, "worker-a");
+        async move { s.place(&p).await.unwrap() }
+    }))
+    .await;
+    let placed = results.iter().filter(|r| matches!(r, PlaceOutcome::Placed(_))).count();
+    assert_eq!(placed, 2);
+    for r in &results {
+        if let PlaceOutcome::Rejected(r) = r {
+            assert!(matches!(r, AllocationRejection::NoWorkerCapacity { reserved: 2, limit: 2 }));
+        }
+    }
+    assert_eq!(count(&db, "SELECT count(*) FROM execution_reservations").await, 2);
+    assert_eq!(count(&db, "SELECT count(*) FROM pipelines WHERE worker_id IS NOT NULL").await, 2);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m4_c02_placements_on_different_workers_share_the_last_source_quota() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    let workers: Vec<String> = (0..6).map(|i| format!("w{i}")).collect();
+    let names: Vec<&str> = workers.iter().map(String::as_str).collect();
+    let limits: Vec<(&str, u32)> = names.iter().map(|w| (*w, 4)).collect();
+    s.sync_budgets(&budgets(5, &limits)).await.unwrap();
+    let generations = running_queue(s, 6, 2, &names).await;
+    let results = join_all(generations.iter().enumerate().map(|(i, g)| {
+        let s = s.clone();
+        let p = placement(&format!("p{i}"), *g, &format!("w{i}"));
+        async move { s.place(&p).await.unwrap() }
+    }))
+    .await;
+    assert_eq!(results.iter().filter(|r| matches!(r, PlaceOutcome::Placed(_))).count(), 2);
+    let reserved =
+        count(&db, "SELECT COALESCE(sum(slot_demand), 0)::bigint FROM source_reservations");
+    assert_eq!(reserved.await, 4, "budget 5, demand 2 each: never overcommitted");
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m4_c03_manual_and_automatic_binding_race() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    s.sync_budgets(&budgets(100, &[("worker-a", 50), ("worker-b", 50)])).await.unwrap();
+    s.authorize_worker("worker-a", "worker-a-inc").await.unwrap();
+    for i in 0..20 {
+        let id = PipelineId::new(format!("r{i}")).unwrap();
+        s.create(definition(id.as_str()), Some(resources(1))).await.unwrap();
+        let manual = s.assign(&id, "worker-b", "manual");
+        let automatic = async {
+            let g = s.set_desired(&id, DesiredState::Running).await.unwrap().record.generation;
+            s.place(&placement(id.as_str(), g, "worker-a")).await
+        };
+        let (_, _) = tokio::join!(manual, automatic);
+        let record = s.get(&id).await.unwrap();
+        let binding = record.assignment.expect("one of them wins");
+        let origin = if binding.worker_id == "worker-a" {
+            AssignmentOrigin::Automatic
+        } else {
+            AssignmentOrigin::Manual
+        };
+        assert_eq!(binding.origin, origin);
+        assert_eq!(record.source_reservation.unwrap().slot_demand, 1);
+        assert_eq!(record.execution_reservation.is_some(), origin == AssignmentOrigin::Automatic);
+    }
+    assert_eq!(count(&db, "SELECT count(*) FROM source_reservations").await, 20);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m4_c04_duplicate_placement_of_one_pipeline() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    let workers: Vec<String> = (0..8).map(|i| format!("w{i}")).collect();
+    let names: Vec<&str> = workers.iter().map(String::as_str).collect();
+    let limits: Vec<(&str, u32)> = names.iter().map(|w| (*w, 4)).collect();
+    s.sync_budgets(&budgets(100, &limits)).await.unwrap();
+    let g = running_queue(s, 1, 2, &names).await[0];
+    let results = join_all(names.iter().map(|w| {
+        let s = s.clone();
+        let p = placement("p0", g, w);
+        async move { s.place(&p).await.unwrap() }
+    }))
+    .await;
+    assert_eq!(results.iter().filter(|r| matches!(r, PlaceOutcome::Placed(_))).count(), 1);
+    assert_eq!(count(&db, "SELECT count(*) FROM execution_reservations").await, 1);
+    assert_eq!(count(&db, "SELECT count(*) FROM source_reservations").await, 1);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m4_c05_stale_placements_and_releases_are_rejected() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    s.sync_budgets(&budgets(100, &[("worker-a", 4)])).await.unwrap();
+    let g = running_queue(s, 1, 1, &["worker-a"]).await[0];
+    let id = PipelineId::new("p0").unwrap();
+    // Stop commits before the placement transaction.
+    s.set_desired(&id, DesiredState::Stopped).await.unwrap();
+    let stale = s.place(&placement("p0", g, "worker-a")).await.unwrap();
+    assert!(matches!(stale, PlaceOutcome::Rejected(AllocationRejection::Stale { .. })));
+    let g = s.set_desired(&id, DesiredState::Running).await.unwrap().record.generation;
+    assert!(matches!(
+        s.place(&placement("p0", g, "worker-a")).await.unwrap(),
+        PlaceOutcome::Placed(_)
+    ));
+    // Desired running: nothing to release.
+    assert!(!s.release_execution(&id, g).await.unwrap());
+    let stopped = s.set_desired(&id, DesiredState::Stopped).await.unwrap().record.generation;
+    assert!(!s.release_execution(&id, g).await.unwrap(), "older generation");
+    let results = join_all((0..4).map(|_| s.release_execution(&id, stopped))).await;
+    assert_eq!(results.iter().filter(|r| *r.as_ref().unwrap()).count(), 1, "released once");
+    // A newer admission survives a stale release.
+    let g = s.set_desired(&id, DesiredState::Running).await.unwrap().record.generation;
+    let bound = s.get(&id).await.unwrap().assignment.unwrap();
+    let admission = Admission {
+        pipeline_id: id.clone(),
+        assignment_id: bound.assignment_id,
+        worker_id: "worker-a".into(),
+        incarnation: "worker-a-inc".into(),
+        generation: g,
+        reported_limit: 4,
+    };
+    assert_eq!(s.admit(&admission).await.unwrap(), AdmitOutcome::Reserved);
+    assert!(!s.release_execution(&id, stopped).await.unwrap());
+    assert!(s.get(&id).await.unwrap().execution_reservation.is_some());
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m4_c06_lowered_budgets_keep_reservations_and_block_new_ones() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    s.sync_budgets(&budgets(4, &[("worker-a", 4)])).await.unwrap();
+    let generations = running_queue(s, 3, 2, &["worker-a"]).await;
+    for (i, g) in generations.iter().enumerate().take(2) {
+        let placed = s.place(&placement(&format!("p{i}"), *g, "worker-a")).await.unwrap();
+        assert!(matches!(placed, PlaceOutcome::Placed(_)));
+    }
+    s.sync_budgets(&budgets(2, &[("worker-a", 1)])).await.unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM source_reservations").await, 2, "not evicted");
+    let blocked = s.place(&placement("p2", generations[2], "worker-a")).await.unwrap();
+    assert!(matches!(blocked, PlaceOutcome::Rejected(AllocationRejection::NoSourceQuota { .. })));
+    // An existing binding still re-admits with its own source quota, but the
+    // worker limit is now below its reservations.
+    let id = PipelineId::new("p0").unwrap();
+    s.set_desired(&id, DesiredState::Stopped).await.unwrap();
+    let stopped = s.get(&id).await.unwrap().generation;
+    assert!(s.release_execution(&id, stopped).await.unwrap());
+    let g = s.set_desired(&id, DesiredState::Running).await.unwrap().record.generation;
+    let bound = s.get(&id).await.unwrap().assignment.unwrap();
+    let admission = Admission {
+        pipeline_id: id.clone(),
+        assignment_id: bound.assignment_id,
+        worker_id: "worker-a".into(),
+        incarnation: "worker-a-inc".into(),
+        generation: g,
+        reported_limit: 4,
+    };
+    assert!(matches!(
+        s.admit(&admission).await.unwrap(),
+        AdmitOutcome::Rejected(AllocationRejection::NoWorkerCapacity { reserved: 1, limit: 1 })
+    ));
+    s.sync_budgets(&budgets(2, &[("worker-a", 2)])).await.unwrap();
+    assert_eq!(s.admit(&admission).await.unwrap(), AdmitOutcome::Reserved);
+    db.drop_db().await;
+}
+
+/// A database at M3 (migrations 1 and 2) with rows in every interesting state.
+async fn m3_database() -> (TestDb, PgConnection) {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let name = format!("ro_store_m3_{}_{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
+    admin().await.execute(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).await.unwrap();
+    let url = format!("postgres://postgres:{ADMIN_PASSWORD}@localhost:{}/{name}", port());
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"));
+    let mut m3 = sqlx::migrate::Migrator::new(dir).await.unwrap();
+    m3.migrations =
+        m3.migrations.iter().filter(|m| m.version <= 2).cloned().collect::<Vec<_>>().into();
+    m3.run(&mut conn).await.unwrap();
+    for id in ["running", "ambiguous", "stopped", "unbound", "orphan"] {
+        sqlx_insert(&mut conn, &definition(id)).await;
+    }
+    conn.execute(
+        "INSERT INTO workers (id, authorized_incarnation) VALUES ('worker-a', 'inc-a'); \
+         UPDATE pipelines SET desired_state = 'running', generation = 2 \
+           WHERE id IN ('running', 'unbound', 'orphan'); \
+         UPDATE pipelines SET desired_state = 'stopped', generation = 3 WHERE id = 'ambiguous'; \
+         UPDATE pipelines SET worker_id = 'worker-a', assignment_id = 'asg-' || id, \
+           assigned_at = now() WHERE id IN ('running', 'ambiguous', 'stopped'); \
+         UPDATE pipelines SET worker_id = 'worker-gone', assignment_id = 'asg-orphan', \
+           assigned_at = now() WHERE id = 'orphan'; \
+         INSERT INTO dispatches (pipeline_id, worker_id, incarnation, generation, intent, command_id) \
+           VALUES ('running', 'worker-a', 'inc-a', 2, 'running', 'asg-running/inc-a/2/running'), \
+                  ('ambiguous', 'worker-a', 'inc-a', 2, 'running', 'asg-ambiguous/inc-a/2/running');",
+    )
+    .await
+    .unwrap();
+    (TestDb { name: name.clone(), store: TestDb::connect(&name) }, conn)
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m4_c24_populated_m3_catalog_migrates_conservatively() {
+    let (db, conn) = m3_database().await;
+    conn.close().await.unwrap();
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let records = s.list().await.unwrap();
+    let get = |id: &str| records.iter().find(|r| r.id().as_str() == id).cloned().unwrap();
+    let running = get("running");
+    assert_eq!(running.definition, definition("running"), "ETL identity unchanged");
+    assert_eq!((running.desired, running.generation), (DesiredState::Running, 2));
+    let binding = running.assignment.as_ref().unwrap();
+    assert_eq!(
+        (binding.assignment_id.as_str(), binding.origin),
+        ("asg-running", AssignmentOrigin::Manual)
+    );
+    assert_eq!(running.dispatch.as_ref().unwrap().command_id, "asg-running/inc-a/2/running");
+    assert_eq!(running.execution_reservation.as_ref().unwrap().origin, "migrated");
+    assert!(running.queue.is_some());
+    // A start may have escaped before the stop: the unit stays held.
+    let ambiguous = get("ambiguous");
+    assert_eq!(ambiguous.execution_reservation.as_ref().unwrap().incarnation, "inc-a");
+    let stopped = get("stopped");
+    assert!(stopped.execution_reservation.is_none(), "never dispatched, nothing to hold");
+    let unbound = get("unbound");
+    assert!(unbound.assignment.is_none() && unbound.execution_reservation.is_none());
+    for record in [&running, &ambiguous, &stopped, &unbound] {
+        assert!(record.resources.is_none() && record.source_reservation.is_none());
+    }
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m4_c25_undeclared_or_unknown_scopes_fail_closed() {
+    let (db, conn) = m3_database().await;
+    conn.close().await.unwrap();
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.sync_budgets(&budgets(2, &[("worker-a", 4)])).await.unwrap();
+    let id = PipelineId::new("running").unwrap();
+    let admission = Admission {
+        pipeline_id: id.clone(),
+        assignment_id: "asg-running".into(),
+        worker_id: "worker-a".into(),
+        incarnation: "inc-a".into(),
+        generation: 2,
+        reported_limit: 4,
+    };
+    assert!(matches!(
+        s.admit(&admission).await.unwrap(),
+        AdmitOutcome::Rejected(AllocationRejection::NotConfigured { .. })
+    ));
+    // Existing commitments are recorded even beyond the budget.
+    s.declare_resources(&id, &resources(2)).await.unwrap();
+    let ambiguous = PipelineId::new("ambiguous").unwrap();
+    s.declare_resources(&ambiguous, &resources(2)).await.unwrap();
+    let reserved =
+        count(&db, "SELECT COALESCE(sum(slot_demand), 0)::bigint FROM source_reservations");
+    assert_eq!(reserved.await, 4, "over a budget of 2: visible, not refused");
+    assert!(matches!(
+        s.declare_resources(&id, &resources(3)).await,
+        Err(StoreError::ResourcesRejected(_))
+    ));
+    assert!(!s.declare_resources(&id, &resources(2)).await.unwrap().changed, "replay");
+    assert_eq!(s.admit(&admission).await.unwrap(), AdmitOutcome::AlreadyReserved);
+    // Undeclared stopped pipelines cannot be bound; unknown sources are refused.
+    let unbound = PipelineId::new("unbound").unwrap();
+    s.set_desired(&unbound, DesiredState::Stopped).await.unwrap();
+    assert_eq!(
+        s.assign(&unbound, "worker-a", "t").await,
+        Err(StoreError::AssignRejected(AssignRejection::MissingResources))
+    );
+    let mut north = resources(1);
+    north.source_cluster_id = "pg-north".into();
+    s.declare_resources(&unbound, &north).await.unwrap();
+    assert!(matches!(
+        s.assign(&unbound, "worker-a", "t").await,
+        Err(StoreError::AssignRejected(AssignRejection::Allocation(
+            AllocationRejection::NotConfigured { .. }
+        )))
+    ));
     db.drop_db().await;
 }

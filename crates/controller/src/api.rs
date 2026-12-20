@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -16,6 +16,7 @@ use tracing::error;
 
 use crate::{
     profiles::CreatePipeline,
+    scheduling::ResourceRequest,
     service::{Controller, RecoverRequest, ServiceError},
 };
 
@@ -31,6 +32,9 @@ pub fn router<S: Catalog, W: WorkerApi>(controller: Arc<Controller<S, W>>) -> Ro
         .route("/v1/pipelines/{id}/stop", post(stop::<S, W>))
         .route("/v1/pipelines/{id}/retry", post(retry::<S, W>))
         .route("/v1/pipelines/{id}/assignment", put(assign::<S, W>))
+        .route("/v1/pipelines/{id}/resources", put(declare::<S, W>))
+        .route("/v1/source-budgets", get(source_budgets::<S, W>))
+        .route("/v1/scheduling/queue", get(queue::<S, W>))
         .route("/v1/workers", get(workers::<S, W>))
         .route("/v1/workers/{id}", get(worker::<S, W>))
         .route("/v1/workers/{id}/recover", post(recover::<S, W>))
@@ -82,6 +86,18 @@ impl From<ServiceError> for ApiError {
                 message: "the pipeline definition is invalid".into(),
                 issues,
             },
+            ServiceError::InvalidResources(issues) => Self {
+                status: S::UNPROCESSABLE_ENTITY,
+                code: "invalid_resource_declaration",
+                message: "the resource declaration is invalid".into(),
+                issues,
+            },
+            ServiceError::Store(StoreError::ResourcesRejected(reason)) => {
+                Self::new(S::CONFLICT, "resources_rejected", reason)
+            }
+            ServiceError::Incompatible(reason) => {
+                Self::new(S::CONFLICT, "incompatible_profiles", reason)
+            }
             ServiceError::Store(StoreError::NotFound(id)) => {
                 Self::new(S::NOT_FOUND, "pipeline_not_found", format!("pipeline {id} not found"))
             }
@@ -270,4 +286,41 @@ async fn recover<S: Catalog, W: WorkerApi>(
 ) -> Result<Response, ApiError> {
     let Json(request) = body.map_err(|r| bad_json(&r))?;
     Ok(Json(c.recover(&id, request).await?).into_response())
+}
+
+async fn declare<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    Path(id): Path<String>,
+    body: Result<Json<ResourceRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let Json(request) = body.map_err(|r| bad_json(&r))?;
+    Ok(Json(c.declare_resources(&id, request).await?).into_response())
+}
+
+async fn source_budgets<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+) -> Result<Response, ApiError> {
+    Ok(Json(json!({ "source_budgets": c.source_budgets().await? })).into_response())
+}
+
+const QUEUE_DEFAULT: usize = 100;
+const QUEUE_MAX: usize = 1_000;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueueQuery {
+    limit: Option<usize>,
+}
+
+/// Waiting running intents in queue order; at most `limit` (default 100, max 1000).
+async fn queue<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    query: Result<Query<QueueQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(query) = query.map_err(|r| {
+        ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", strip_quoted(&r.body_text()))
+    })?;
+    let limit = query.limit.unwrap_or(QUEUE_DEFAULT).clamp(1, QUEUE_MAX);
+    Ok(Json(c.queue(limit).await?).into_response())
 }

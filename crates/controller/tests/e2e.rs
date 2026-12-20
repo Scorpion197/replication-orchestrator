@@ -54,15 +54,8 @@ async fn e01_e02_three_pipelines_across_two_workers_with_cdc() {
         let (status, view) = c.create(pipe, "etl-state-it").await;
         assert_eq!((status, view["assignment"].is_null()), (201, true), "{view}");
     }
-    // Unbound and running: waits, nothing replicates.
-    c.start(&fx.pipes[0]).await;
-    let waiting = c
-        .wait_for(&fx.pipes[0], CONVERGE, "waiting", |v| v["condition"] == "waiting_for_assignment")
-        .await;
-    assert!(waiting["run"].is_null());
-    assert!(fx.slots(0).await.is_empty());
-    c.stop(&fx.pipes[0]).await;
-
+    // Unbound running pipelines are placed automatically since M4 (see e2e_m4.rs);
+    // here every binding is manual.
     let workers = [A, A, B];
     for (pipe, worker) in fx.pipes.iter().zip(workers) {
         assert_eq!(c.assign(pipe, worker).await.0, 200);

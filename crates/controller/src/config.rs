@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, net::SocketAddr, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    path::Path,
+    time::Duration,
+};
 
 use ro_common::{
     ConfigError, ConfigIssue, PostgresEndpoint, RuntimeOptions, SecretRef, validate_endpoint,
@@ -22,6 +27,62 @@ pub struct AppConfig {
     /// Used to validate new definitions; workers resolve the same names locally.
     #[serde(default)]
     pub profiles: ProfilesConfig,
+    /// Canonical source clusters: the scope of a managed slot budget. Several
+    /// source profiles (databases, users) can resolve to one cluster.
+    #[serde(default)]
+    pub source_clusters: BTreeMap<String, SourceCluster>,
+    #[serde(default)]
+    pub scheduler: SchedulerSettings,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceCluster {
+    /// Logical slot units the orchestrator may reserve on this cluster. A
+    /// planning quota, not observed slot occupancy.
+    pub managed_slot_budget: u32,
+    /// Source profiles that resolve to this cluster.
+    pub profiles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulerSettings {
+    /// Pause between scheduling passes (a pass also runs on new intents).
+    #[serde(default = "default_scheduler_interval")]
+    pub interval_ms: u64,
+    /// Waiting pipelines considered per pass; a cursor rotates through longer queues.
+    #[serde(default = "default_scan_limit")]
+    pub scan_limit: usize,
+    /// Placement transactions committed per pass at most.
+    #[serde(default = "default_max_placements")]
+    pub max_placements_per_pass: usize,
+}
+
+fn default_scheduler_interval() -> u64 {
+    1_000
+}
+fn default_scan_limit() -> usize {
+    1_000
+}
+fn default_max_placements() -> usize {
+    16
+}
+
+impl Default for SchedulerSettings {
+    fn default() -> Self {
+        Self {
+            interval_ms: default_scheduler_interval(),
+            scan_limit: default_scan_limit(),
+            max_placements_per_pass: default_max_placements(),
+        }
+    }
+}
+
+impl SchedulerSettings {
+    pub fn interval(&self) -> Duration {
+        Duration::from_millis(self.interval_ms)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -30,6 +91,17 @@ pub struct RosterEntry {
     pub id: String,
     /// gRPC endpoint, e.g. `http://127.0.0.1:50061`. Not an identity.
     pub endpoint: String,
+    /// Configured execution limit; the effective one is also capped by the
+    /// worker's own reported limit.
+    pub max_executions: u32,
+    /// Declared capabilities, intersected with what the worker reports. When
+    /// absent, the reported profiles are used as they are.
+    #[serde(default)]
+    pub sources: Option<Vec<String>>,
+    #[serde(default)]
+    pub destinations: Option<Vec<String>>,
+    #[serde(default)]
+    pub states: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -265,6 +337,21 @@ impl AppConfig {
             "store.max_connections",
             "must be between 1 and 64",
         );
+        check(
+            (50..=60_000).contains(&self.scheduler.interval_ms),
+            "scheduler.interval_ms",
+            "must be between 50 and 60000",
+        );
+        check(
+            (1..=100_000).contains(&self.scheduler.scan_limit),
+            "scheduler.scan_limit",
+            "must be between 1 and 100000",
+        );
+        check(
+            (1..=1_000).contains(&self.scheduler.max_placements_per_pass),
+            "scheduler.max_placements_per_pass",
+            "must be between 1 and 1000",
+        );
         let store_endpoint = PostgresEndpoint {
             host: s.host.clone(),
             port: s.port,
@@ -273,9 +360,35 @@ impl AppConfig {
             password: s.password.clone(),
         };
         issues.extend(validate_endpoint("store", &store_endpoint));
-        issues.extend(validate_roster(&self.workers));
+        issues.extend(validate_roster(&self.workers, &self.profiles));
+        issues.extend(validate_clusters(&self.source_clusters, &self.profiles));
         issues.extend(self.profiles.validate());
         if issues.is_empty() { Ok(()) } else { Err(ConfigError::new(issues)) }
+    }
+
+    /// The cluster a source profile resolves to, if any.
+    pub fn source_cluster(&self, profile: &str) -> Option<&str> {
+        self.source_clusters
+            .iter()
+            .find(|(_, c)| c.profiles.iter().any(|p| p == profile))
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// Budgets as configured, with a revision that changes with any value.
+    pub fn budgets(&self) -> ro_store::Budgets {
+        let sources: BTreeMap<String, u32> = self
+            .source_clusters
+            .iter()
+            .map(|(id, c)| (id.clone(), c.managed_slot_budget))
+            .collect();
+        let workers: BTreeMap<String, u32> =
+            self.workers.iter().map(|w| (w.id.clone(), w.max_executions)).collect();
+        // FNV-1a over a canonical rendering: stable across runs and builds.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in format!("{sources:?}{workers:?}").bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        ro_store::Budgets { revision: format!("{hash:016x}"), sources, workers }
     }
 
     /// Secrets the controller itself needs. Profile secrets are resolved only
@@ -287,7 +400,7 @@ impl AppConfig {
 
 /// Roster ids and endpoints must be unique. An endpoint is not an identity,
 /// but two entries sharing one would make the identities ambiguous.
-fn validate_roster(workers: &[RosterEntry]) -> Vec<ConfigIssue> {
+fn validate_roster(workers: &[RosterEntry], profiles: &ProfilesConfig) -> Vec<ConfigIssue> {
     let mut issues = Vec::new();
     let mut ids = BTreeSet::new();
     let mut endpoints = BTreeSet::new();
@@ -301,6 +414,27 @@ fn validate_roster(workers: &[RosterEntry]) -> Vec<ConfigIssue> {
         }
         if !ids.insert(worker.id.clone()) {
             issues.push(ConfigIssue::new(format!("{path}.id"), "duplicate worker id"));
+        }
+        if !(1..=10_000).contains(&worker.max_executions) {
+            issues.push(ConfigIssue::new(
+                format!("{path}.max_executions"),
+                "must be between 1 and 10000",
+            ));
+        }
+        let lists = [
+            ("sources", &worker.sources, profiles.source.keys().collect::<BTreeSet<_>>()),
+            ("destinations", &worker.destinations, profiles.destination.keys().collect()),
+            ("states", &worker.states, profiles.state.keys().collect()),
+        ];
+        for (field, list, known) in lists {
+            for name in list.iter().flatten() {
+                if !known.contains(name) {
+                    issues.push(ConfigIssue::new(
+                        format!("{path}.{field}"),
+                        format!("unknown profile {name}"),
+                    ));
+                }
+            }
         }
         match url::Url::parse(&worker.endpoint) {
             Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => {
@@ -320,6 +454,46 @@ fn validate_roster(workers: &[RosterEntry]) -> Vec<ConfigIssue> {
                 format!("{path}.endpoint"),
                 "must be an http:// or https:// URL with a host",
             )),
+        }
+    }
+    issues
+}
+
+/// Every cluster has a valid id and only known profiles; a source profile
+/// belongs to at most one cluster, so its quota scope is unambiguous.
+fn validate_clusters(
+    clusters: &BTreeMap<String, SourceCluster>,
+    profiles: &ProfilesConfig,
+) -> Vec<ConfigIssue> {
+    let mut issues = Vec::new();
+    let mut owner: BTreeMap<&str, &str> = BTreeMap::new();
+    for (id, cluster) in clusters {
+        let path = format!("source_clusters.{id}");
+        if !valid_worker_id(id) {
+            issues.push(ConfigIssue::new(
+                path.clone(),
+                "cluster id must be 1-63 characters of [a-z0-9_-]",
+            ));
+        }
+        if cluster.managed_slot_budget > 100_000 {
+            issues.push(ConfigIssue::new(
+                format!("{path}.managed_slot_budget"),
+                "must be at most 100000",
+            ));
+        }
+        for profile in &cluster.profiles {
+            if !profiles.source.contains_key(profile) {
+                issues.push(ConfigIssue::new(
+                    format!("{path}.profiles"),
+                    format!("unknown source profile {profile}"),
+                ));
+            }
+            if let Some(other) = owner.insert(profile, id) {
+                issues.push(ConfigIssue::new(
+                    format!("{path}.profiles"),
+                    format!("source profile {profile} already belongs to cluster {other}"),
+                ));
+            }
         }
     }
     issues
@@ -365,13 +539,20 @@ url = "http://localhost:8124"
 user = "orchestrator"
 password = { env = "RO_CLICKHOUSE_PASSWORD" }
 
+[source_clusters.pg-east]
+managed_slot_budget = 6
+profiles = ["source-local"]
+
 [[workers]]
 id = "worker-a"
 endpoint = "http://127.0.0.1:50061"
+max_executions = 2
 
 [[workers]]
 id = "worker-b"
 endpoint = "http://127.0.0.1:50062"
+max_executions = 3
+sources = ["source-local"]
 "#;
 
     #[test]
@@ -407,5 +588,28 @@ endpoint = "http://127.0.0.1:50062"
         let text = BASE.replace("http://127.0.0.1:50062", "127.0.0.1:50062");
         let err = AppConfig::from_toml_str(&text).unwrap_err().to_string();
         assert!(err.contains("workers[1].endpoint"), "{err}");
+    }
+
+    #[test]
+    fn source_clusters_and_capabilities_are_validated() {
+        let config = AppConfig::from_toml_str(BASE).unwrap();
+        assert_eq!(config.source_cluster("source-local"), Some("pg-east"));
+        assert_eq!(config.source_cluster("nope"), None);
+        let budgets = config.budgets();
+        assert_eq!(budgets.sources["pg-east"], 6);
+        assert_eq!(budgets.workers["worker-b"], 3);
+        let mut changed = config.clone();
+        changed.workers[0].max_executions = 5;
+        assert_ne!(changed.budgets().revision, budgets.revision);
+
+        let text = BASE.replace("max_executions = 3", "max_executions = 0")
+            + "\n[source_clusters.pg-west]\nmanaged_slot_budget = 2\n\
+               profiles = [\"source-local\", \"ghost\"]\n";
+        let text = text.replace(r#"sources = ["source-local"]"#, r#"sources = ["ghost"]"#);
+        let err = AppConfig::from_toml_str(&text).unwrap_err().to_string();
+        assert!(err.contains("workers[1].max_executions"), "{err}");
+        assert!(err.contains("workers[1].sources"), "{err}");
+        assert!(err.contains("already belongs to cluster"), "{err}");
+        assert!(err.contains("unknown source profile ghost"), "{err}");
     }
 }

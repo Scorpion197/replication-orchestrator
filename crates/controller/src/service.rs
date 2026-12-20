@@ -12,22 +12,26 @@ use ro_common::{
     CleanupState, ConfigIssue, LifecycleState, PipelineId, PipelineStatus, RuntimeOptions,
 };
 use ro_protocol::{Execution, Intent, WorkerApi};
-use ro_store::{Catalog, Created, DesiredState, PipelineRecord, Recovery, StoreError};
+use ro_store::{
+    AssignmentOrigin, Catalog, Created, DesiredState, PipelineRecord, Recovery, StoreError,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::{
-    assess::{Assessment, Condition, Inputs, ObservedState, Placement, assess, run_label},
+    assess::{Action, Assessment, Condition, Inputs, ObservedState, Placement, assess, run_label},
     config::ControllerSettings,
     fleet::{Connectivity, Fleet, Verification, WorkerState},
     profiles::{CreatePipeline, Profiles},
+    scheduling::{self, PlacementConfig, ResourceRequest, Waits},
 };
 
 /// State shared between the API and the reconcilers of one control-plane instance.
 #[derive(Debug, Default)]
 pub struct Health {
     pub reconciler_running: AtomicBool,
+    pub scheduler_running: AtomicBool,
     pub accepting: AtomicBool,
     notes: Mutex<HashMap<PipelineId, String>>,
 }
@@ -51,6 +55,8 @@ impl Health {
 pub enum ServiceError {
     #[error("invalid pipeline definition")]
     Invalid(Vec<ConfigIssue>),
+    #[error("invalid resource declaration")]
+    InvalidResources(Vec<ConfigIssue>),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error("retry rejected: {0}")]
@@ -61,6 +67,8 @@ pub enum ServiceError {
     RecoveryPrecondition(String),
     #[error("worker observation unavailable: {0}")]
     WorkerUnavailable(String),
+    #[error("incompatible worker: {0}")]
+    Incompatible(String),
     #[error("control plane is shutting down")]
     ShuttingDown,
 }
@@ -74,6 +82,9 @@ pub struct Controller<S, W> {
     pub health: Arc<Health>,
     /// Bumped on every committed intent change; wakes the reconcilers.
     pub intents: watch::Sender<u64>,
+    pub placement: PlacementConfig,
+    /// Latest scheduling and admission waits, for status only.
+    pub waits: Waits,
     tokens: AtomicU64,
 }
 
@@ -116,6 +127,7 @@ pub struct PipelineView {
     pub last_run_error: Option<RunErrorView>,
     pub failure: Option<FailureView>,
     pub dispatch: Option<DispatchView>,
+    pub scheduling: SchedulingView,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -125,7 +137,78 @@ pub struct AssignmentView {
     pub worker_id: String,
     pub assignment_id: String,
     pub assigned_at: DateTime<Utc>,
+    pub origin: AssignmentOrigin,
     pub authorized_incarnation: Option<String>,
+    /// Decision metadata of an automatic placement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<serde_json::Value>,
+}
+
+/// Placement and admission status. Logical quota units, not measured slots.
+#[derive(Debug, Serialize)]
+pub struct SchedulingView {
+    /// Stable reason code, e.g. waiting_for_source_budget or converged.
+    pub condition: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub source_cluster_id: Option<String>,
+    pub slot_demand: Option<u32>,
+    pub slot_demand_basis: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_slot_units: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_slot_units: Option<u32>,
+    pub source_reserved: bool,
+    pub execution_reserved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_reservation: Option<ReservationView>,
+    pub queue_position: Option<u64>,
+    pub queued_at: Option<DateTime<Utc>>,
+    /// Age of the current wait reason, when waiting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_since: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReservationView {
+    pub worker_id: String,
+    pub incarnation: String,
+    pub generation: u64,
+    pub origin: String,
+    pub reserved_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SourceBudgetView {
+    pub cluster_id: String,
+    pub profiles: Vec<String>,
+    pub managed_slot_budget: u32,
+    pub reserved_slot_units: u32,
+    pub available_slot_units: u32,
+    pub over_budget: bool,
+    pub bindings: usize,
+    pub revision: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QueueEntryView {
+    pub id: PipelineId,
+    pub generation: u64,
+    pub queue_position: Option<u64>,
+    pub queued_at: Option<DateTime<Utc>>,
+    pub wait_age_ms: Option<u64>,
+    /// Bound worker when waiting for admission; `None` when waiting for placement.
+    pub worker_id: Option<String>,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QueueView {
+    pub total: usize,
+    pub limit: usize,
+    pub entries: Vec<QueueEntryView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -199,6 +282,30 @@ pub struct WorkerView {
     pub executions: Option<usize>,
     pub assigned_pipelines: Vec<PipelineId>,
     pub recovery: Option<RecoveryView>,
+    pub budget: WorkerBudgetView,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkerBudgetView {
+    pub configured_limit: u32,
+    /// Last fresh report; `None` when not freshly observed.
+    pub reported_limit: Option<u32>,
+    /// min(configured, reported); 0 without a fresh report.
+    pub effective_limit: u32,
+    pub reserved_executions: u32,
+    pub over_budget: bool,
+    /// Why no new work is placed or admitted here, if none is.
+    pub placement_blocker: Option<&'static str>,
+    /// Live executions without a matching reservation.
+    pub inconsistent: Option<String>,
+    pub capabilities: CapabilitiesView,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CapabilitiesView {
+    pub sources: Vec<String>,
+    pub destinations: Vec<String>,
+    pub states: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -257,6 +364,7 @@ pub fn assess_record(
     worker: Option<&WorkerState>,
     stale_after: Duration,
     definition_error: Option<&str>,
+    start_blocker: Option<(&'static str, &str)>,
 ) -> Assessment {
     let detail: String;
     let placement = match (&record.assignment, worker) {
@@ -305,7 +413,7 @@ pub fn assess_record(
             }
         },
     };
-    assess(&Inputs { record, placement, definition_error })
+    assess(&Inputs { record, placement, definition_error, start_blocker })
 }
 
 fn run_view(incarnation: &str, s: &PipelineStatus) -> Option<RunView> {
@@ -341,8 +449,20 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             settings,
             health: Arc::new(health),
             intents,
+            placement: PlacementConfig::default(),
+            waits: Waits::default(),
             tokens: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_placement(mut self, placement: PlacementConfig) -> Self {
+        self.placement = placement;
+        self
+    }
+
+    /// Wakes the reconcilers and the scheduler.
+    pub fn wake(&self) {
+        self.intent_committed();
     }
 
     fn accepting(&self) -> Result<(), ServiceError> {
@@ -364,7 +484,14 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
 
     pub fn assess(&self, record: &PipelineRecord, worker: Option<&WorkerState>) -> Assessment {
         let definition_error = self.profiles.spec_for(&record.definition).err();
-        assess_record(record, worker, self.settings.stale_after(), definition_error.as_deref())
+        let blocker = self.placement.resource_blocker(record);
+        assess_record(
+            record,
+            worker,
+            self.settings.stale_after(),
+            definition_error.as_deref(),
+            blocker.as_ref().map(|(code, m)| (*code, m.as_str())),
+        )
     }
 
     pub async fn create(
@@ -372,16 +499,128 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
         request: CreatePipeline,
     ) -> Result<(bool, PipelineView), ServiceError> {
         self.accepting()?;
+        let resource_request = ResourceRequest {
+            slot_demand: request.slot_demand,
+            tables: request.tables,
+            source_cluster_id: request.source_cluster_id.clone(),
+        };
         let definition = self.profiles.define(request).map_err(ServiceError::Invalid)?;
-        let (created, record) = match self.store.create(definition).await? {
+        let resources = self
+            .placement
+            .resources(&definition.source_profile, &definition.options, &resource_request)
+            .map_err(ServiceError::InvalidResources)?;
+        let (created, record) = match self.store.create(definition, Some(resources)).await? {
             Created::New(record) => (true, record),
             Created::Existing(record) => (false, record),
         };
         if created {
+            let r = record.resources.as_ref();
             info!(pipeline_id = %record.id(), generation = record.generation,
+                source_cluster_id = r.map_or("-", |r| r.source_cluster_id.as_str()),
+                slot_demand = r.map_or(0, |r| r.slot_demand),
                 "pipeline created (desired stopped, unassigned)");
         }
         Ok((created, self.view(record)))
+    }
+
+    /// Declares resources of a pipeline created before M4. Set once.
+    pub async fn declare_resources(
+        &self,
+        id: &PipelineId,
+        request: ResourceRequest,
+    ) -> Result<PipelineView, ServiceError> {
+        self.accepting()?;
+        let current = self.store.get(id).await?;
+        let d = &current.definition;
+        let resources = self
+            .placement
+            .resources(&d.source_profile, &d.options, &request)
+            .map_err(ServiceError::InvalidResources)?;
+        let change = self.store.declare_resources(id, &resources).await?;
+        if change.changed {
+            info!(pipeline_id = %id, source_cluster_id = %resources.source_cluster_id,
+                slot_demand = resources.slot_demand,
+                bound = change.record.assignment.is_some(), "resources declared");
+            self.intent_committed();
+        }
+        Ok(self.view(change.record))
+    }
+
+    pub async fn source_budgets(&self) -> Result<Vec<SourceBudgetView>, ServiceError> {
+        let records = self.store.list().await?;
+        let snapshots = scheduling::source_snapshots(&self.placement, &records);
+        Ok(snapshots
+            .into_iter()
+            .map(|s| SourceBudgetView {
+                profiles: self
+                    .placement
+                    .clusters
+                    .get(&s.cluster_id)
+                    .map(|c| c.profiles.clone())
+                    .unwrap_or_default(),
+                bindings: records
+                    .iter()
+                    .filter(|r| {
+                        r.source_reservation
+                            .as_ref()
+                            .is_some_and(|sr| sr.source_cluster_id == s.cluster_id)
+                    })
+                    .count(),
+                managed_slot_budget: s.budget,
+                reserved_slot_units: s.reserved,
+                available_slot_units: s.available(),
+                over_budget: s.over_budget(),
+                revision: self.placement.budgets.revision.clone(),
+                cluster_id: s.cluster_id,
+            })
+            .collect())
+    }
+
+    /// Running intents not executing yet: unbound ones waiting for placement and
+    /// bound ones without an execution reservation. Queue order.
+    pub async fn queue(&self, limit: usize) -> Result<QueueView, ServiceError> {
+        let records = self.store.list().await?;
+        let mut waiting: Vec<&PipelineRecord> = records
+            .iter()
+            .filter(|r| {
+                r.desired == DesiredState::Running
+                    && !r.is_blocked()
+                    && (r.assignment.is_none() || r.execution_reservation.is_none())
+            })
+            .collect();
+        waiting.sort_by(|a, b| scheduling::queue_key(a).cmp(&scheduling::queue_key(b)));
+        let now = Utc::now();
+        let entries = waiting
+            .iter()
+            .take(limit)
+            .map(|r| {
+                let wait = self.waits.get(r.id(), r.generation);
+                let reason = wait.as_ref().map_or_else(
+                    || {
+                        if r.assignment.is_none() {
+                            "waiting_for_placement"
+                        } else {
+                            "start_pending"
+                        }
+                        .to_owned()
+                    },
+                    |w| w.code.to_owned(),
+                );
+                QueueEntryView {
+                    id: r.id().clone(),
+                    generation: r.generation,
+                    queue_position: r.queue.map(|q| q.seq),
+                    queued_at: r.queue.map(|q| q.queued_at),
+                    wait_age_ms: r.queue.map(|q| {
+                        u64::try_from((now - q.queued_at).num_milliseconds()).unwrap_or(0)
+                    }),
+                    worker_id: r.assignment.as_ref().map(|a| a.worker_id.clone()),
+                    reason,
+                    message: wait.map(|w| w.message),
+                }
+            })
+            .collect();
+        Ok(QueueView { total: waiting.len(), limit, entries })
     }
 
     pub async fn get(&self, id: &PipelineId) -> Result<PipelineView, ServiceError> {
@@ -462,11 +701,15 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             return Err(ServiceError::UnknownWorker(worker_id.to_owned()));
         }
         let token = self.new_assignment_id(id, worker_id);
+        let current = self.store.get(id).await?;
+        if current.assignment.is_none() {
+            self.check_compatible(&current, worker_id)?;
+        }
         let change = self.store.assign(id, worker_id, &token).await?;
         let assignment = change.record.assignment.clone().expect("assigned");
         if change.changed {
             info!(pipeline_id = %id, %worker_id, assignment_id = %assignment.assignment_id,
-                "pipeline bound to worker");
+                origin = "manual", "pipeline bound to worker; source quota reserved");
             self.intent_committed();
         }
         Ok(AssignView {
@@ -477,7 +720,70 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
         })
     }
 
-    fn new_assignment_id(&self, id: &PipelineId, worker_id: &str) -> String {
+    /// A manual binding needs a verified worker that resolves every profile.
+    fn check_compatible(
+        &self,
+        record: &PipelineRecord,
+        worker_id: &str,
+    ) -> Result<(), ServiceError> {
+        let slot = self
+            .fleet
+            .get(worker_id)
+            .ok_or_else(|| ServiceError::UnknownWorker(worker_id.to_owned()))?;
+        let state = slot.state();
+        let account =
+            scheduling::worker_account(&self.placement, worker_id, &state, &[], Duration::MAX);
+        if state.verification != Verification::Verified || state.info.is_none() {
+            // Not observed yet: only the roster's declared lists can be checked.
+            // The worker re-checks its profiles before it executes anything.
+            let entry = self.placement.roster.get(worker_id);
+            let d = &record.definition;
+            let missing: Vec<String> = [
+                ("source", &d.source_profile, entry.and_then(|e| e.sources.as_ref())),
+                (
+                    "destination",
+                    &d.destination_profile,
+                    entry.and_then(|e| e.destinations.as_ref()),
+                ),
+                ("state", &d.state_profile, entry.and_then(|e| e.states.as_ref())),
+            ]
+            .into_iter()
+            .filter(|(_, p, list)| list.is_some_and(|l| !l.contains(p)))
+            .map(|(kind, p, _)| format!("{kind}:{p}"))
+            .collect();
+            return if missing.is_empty() {
+                Ok(())
+            } else {
+                Err(ServiceError::Incompatible(format!(
+                    "worker {worker_id} is not configured for {}",
+                    missing.join(", ")
+                )))
+            };
+        }
+        let d = &record.definition;
+        let request = ro_scheduler::Request {
+            pipeline_id: d.id.to_string(),
+            source_profile: d.source_profile.clone(),
+            destination_profile: d.destination_profile.clone(),
+            state_profile: d.state_profile.clone(),
+            source_cluster_id: None,
+            slot_demand: 1,
+        };
+        let mut worker = account.snapshot;
+        worker.blocker = None;
+        worker.effective_limit = u32::MAX;
+        match ro_scheduler::reject(&request, &worker) {
+            Some(ro_scheduler::Rejection::MissingProfiles { profiles }) => {
+                Err(ServiceError::Incompatible(format!(
+                    "worker {worker_id} cannot resolve {}",
+                    profiles.join(", ")
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn new_assignment_id(&self, id: &PipelineId, worker_id: &str) -> String {
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() & 0xffff_ffff_ffff);
@@ -498,7 +804,34 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
                     }
                 }
                 let record = records.as_ref().and_then(|r| r.iter().find(|w| w.id == slot.id));
-                self.worker_view(&slot.id, &slot.endpoint, &slot.state(), record, assigned)
+                let state = slot.state();
+                let account = scheduling::worker_account(
+                    &self.placement,
+                    &slot.id,
+                    &state,
+                    pipelines.as_deref().unwrap_or_default(),
+                    self.settings.stale_after(),
+                );
+                let budget = WorkerBudgetView {
+                    configured_limit: account.configured_limit,
+                    reported_limit: account.reported_limit,
+                    effective_limit: account.snapshot.effective_limit,
+                    reserved_executions: account.snapshot.reserved,
+                    over_budget: account.snapshot.reserved > account.snapshot.effective_limit
+                        && account.reported_limit.is_some(),
+                    placement_blocker: account
+                        .snapshot
+                        .blocker
+                        .as_ref()
+                        .map(scheduling::blocker_code),
+                    inconsistent: account.inconsistent,
+                    capabilities: CapabilitiesView {
+                        sources: account.snapshot.sources.into_iter().collect(),
+                        destinations: account.snapshot.destinations.into_iter().collect(),
+                        states: account.snapshot.states.into_iter().collect(),
+                    },
+                };
+                self.worker_view(&slot.id, &slot.endpoint, &state, record, assigned, budget)
             })
             .collect()
     }
@@ -518,6 +851,7 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
         st: &WorkerState,
         record: Option<&ro_store::WorkerRecord>,
         assigned_pipelines: Vec<PipelineId>,
+        budget: WorkerBudgetView,
     ) -> WorkerView {
         let stale_after = self.settings.stale_after();
         let condition = match &st.verification {
@@ -558,6 +892,7 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
                     recovered_at: r.recovered_at,
                 })
             }),
+            budget,
         }
     }
 
@@ -656,6 +991,7 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
     pub async fn ready(&self) -> (bool, serde_json::Value) {
         let store = self.store.ping().await;
         let reconciler = self.health.reconciler_running.load(Ordering::SeqCst);
+        let scheduler = self.health.scheduler_running.load(Ordering::SeqCst);
         let accepting = self.health.accepting.load(Ordering::SeqCst);
         let ready = store.is_ok() && reconciler && accepting;
         let stale_after = self.settings.stale_after();
@@ -665,6 +1001,7 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             "ready": ready,
             "store": if store.is_ok() { "ok" } else { "unavailable" },
             "reconciler": if reconciler { "running" } else { "stopped" },
+            "scheduler": if scheduler { "running" } else { "stopped" },
             "accepting_requests": accepting,
             "workers": workers,
         });
@@ -675,6 +1012,16 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
         let id = record.id().clone();
         let worker = self.worker_state(&record);
         let mut assessment = self.assess(&record, worker.as_ref());
+        let wait = self.waits.get(&id, record.generation);
+        let waiting_to_start = assessment.action == Action::Dispatch(Intent::Running)
+            || assessment.reason == "waiting_for_placement";
+        let mut scheduling_reason = assessment.reason.to_owned();
+        if let Some(w) = wait.as_ref().filter(|_| waiting_to_start) {
+            assessment.condition = w.condition();
+            assessment.reason = w.code;
+            assessment.detail = Some(w.message.clone());
+            scheduling_reason = w.code.to_owned();
+        }
         if let Some(note) = self.health.note_for(&id) {
             let detail = assessment.detail.take().map_or(String::new(), |d| format!("{d}; "));
             assessment.detail = Some(format!("{detail}worker refused the last command: {note}"));
@@ -716,8 +1063,32 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             worker_id: a.worker_id.clone(),
             assignment_id: a.assignment_id.clone(),
             assigned_at: a.assigned_at,
+            origin: a.origin,
             authorized_incarnation: worker.as_ref().and_then(|w| w.authorized.clone()),
+            placement: record.placement.clone(),
         });
+        let wait = wait.filter(|_| waiting_to_start);
+        let scheduling = SchedulingView {
+            condition: scheduling_reason,
+            message: wait.as_ref().map(|w| w.message.clone()),
+            source_cluster_id: record.resources.as_ref().map(|r| r.source_cluster_id.clone()),
+            slot_demand: record.resources.as_ref().map(|r| r.slot_demand),
+            slot_demand_basis: record.resources.as_ref().map(|r| r.basis.clone()),
+            required_slot_units: wait.as_ref().and_then(|w| w.required_slot_units),
+            available_slot_units: wait.as_ref().and_then(|w| w.available_slot_units),
+            source_reserved: record.source_reservation.is_some(),
+            execution_reserved: record.execution_reservation.is_some(),
+            execution_reservation: record.execution_reservation.as_ref().map(|e| ReservationView {
+                worker_id: e.worker_id.clone(),
+                incarnation: e.incarnation.clone(),
+                generation: e.generation,
+                origin: e.origin.clone(),
+                reserved_at: e.reserved_at,
+            }),
+            queue_position: record.queue.map(|q| q.seq),
+            queued_at: record.queue.map(|q| q.queued_at),
+            waiting_since: wait.as_ref().map(|w| w.since),
+        };
         let dispatch = record.dispatch.as_ref().map(|d| DispatchView {
             generation: d.generation,
             intent: d.intent,
@@ -759,6 +1130,7 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             last_run_error,
             failure,
             dispatch,
+            scheduling,
             created_at: record.created_at,
             updated_at: record.updated_at,
         }

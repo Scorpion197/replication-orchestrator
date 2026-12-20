@@ -10,9 +10,11 @@ use sqlx::{
 use tracing::warn;
 
 use crate::{
-    AssignRejection, Assignment, Catalog, Created, DesiredState, Dispatch, FailureMarker,
-    IdentityConflict, IntentChange, PipelineDefinition, PipelineRecord, Recovery,
-    RecoveryRejection, RetryRejection, StoreError, WorkerRecord,
+    Admission, AdmitOutcome, AllocationRejection, AssignRejection, Assignment, AssignmentOrigin,
+    Budgets, Catalog, Created, DesiredState, Dispatch, ExecutionReservation, FailureMarker,
+    IdentityConflict, IntentChange, PipelineDefinition, PipelineRecord, PlaceOutcome, Placement,
+    QueuePosition, Recovery, RecoveryRejection, Resources, RetryRejection, SourceReservation,
+    StoreError, WorkerRecord,
 };
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -70,11 +72,18 @@ const COLUMNS: &str = "p.id, p.etl_pipeline_id, p.publication, p.source_profile,
     p.destination_namespace, p.options, p.desired_state, p.generation, p.failure_generation, \
     p.failure_run, p.failure_kind, p.failure_message, p.failure_cleanup, p.failure_at, \
     p.worker_id, p.assignment_id, p.assigned_at, p.created_at, p.updated_at, \
+    p.source_cluster_id, p.slot_demand, p.slot_demand_basis, p.assignment_origin, p.placement, \
+    p.queue_seq, p.queued_at, \
     d.worker_id AS d_worker_id, d.incarnation AS d_incarnation, d.generation AS d_generation, \
-    d.intent AS d_intent, d.command_id AS d_command_id, d.dispatched_at AS d_dispatched_at";
+    d.intent AS d_intent, d.command_id AS d_command_id, d.dispatched_at AS d_dispatched_at, \
+    sr.source_cluster_id AS sr_cluster, sr.slot_demand AS sr_demand, sr.reserved_at AS sr_at, \
+    er.worker_id AS er_worker, er.incarnation AS er_incarnation, er.generation AS er_generation, \
+    er.origin AS er_origin, er.reserved_at AS er_at";
 
 /// `p` is either the table or a data-modifying CTE returning its rows.
-const JOIN: &str = "LEFT JOIN dispatches d ON d.pipeline_id = p.id";
+const JOIN: &str = "LEFT JOIN dispatches d ON d.pipeline_id = p.id \
+    LEFT JOIN source_reservations sr ON sr.pipeline_id = p.id \
+    LEFT JOIN execution_reservations er ON er.pipeline_id = p.id";
 
 const WORKER_COLUMNS: &str = "id, authorized_incarnation, authorized_at, previous_incarnation, \
     recovery_reason, recovered_at";
@@ -189,6 +198,119 @@ fn generation(value: i64) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| corrupt("generation"))
 }
 
+fn units(value: i32) -> Result<u32, StoreError> {
+    u32::try_from(value).map_err(|_| corrupt("units"))
+}
+
+fn sql_units(value: u32) -> i32 {
+    i32::try_from(value).unwrap_or(i32::MAX)
+}
+
+fn sql_generation(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
+
+async fn fetch_in(tx: &mut Tx<'_>, id: &str) -> Result<Option<PgRow>, sqlx::Error> {
+    let sql = format!("SELECT {COLUMNS} FROM pipelines p {JOIN} WHERE p.id = $1");
+    sqlx::query(sqlx::AssertSqlSafe(sql)).bind(id).fetch_optional(&mut **tx).await
+}
+
+async fn lock_pipeline(tx: &mut Tx<'_>, id: &str) -> Result<Option<PgRow>, sqlx::Error> {
+    sqlx::query(
+        "SELECT worker_id, assignment_id, desired_state, generation, failure_generation, \
+         source_cluster_id, slot_demand FROM pipelines WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+async fn source_budget(tx: &mut Tx<'_>, cluster: &str) -> Result<Option<(i32, i64)>, sqlx::Error> {
+    let budget: Option<i32> = sqlx::query_scalar(
+        "SELECT managed_slot_budget FROM source_budgets WHERE cluster_id = $1 FOR UPDATE",
+    )
+    .bind(cluster)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(budget) = budget else { return Ok(None) };
+    let reserved: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(slot_demand), 0)::bigint FROM source_reservations \
+         WHERE source_cluster_id = $1",
+    )
+    .bind(cluster)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(Some((budget, reserved)))
+}
+
+async fn worker_budget(tx: &mut Tx<'_>, worker: &str) -> Result<Option<(i32, i64)>, sqlx::Error> {
+    let limit: Option<i32> = sqlx::query_scalar(
+        "SELECT execution_limit FROM worker_budgets WHERE worker_id = $1 FOR UPDATE",
+    )
+    .bind(worker)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(limit) = limit else { return Ok(None) };
+    let reserved: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_reservations WHERE worker_id = $1")
+            .bind(worker)
+            .fetch_one(&mut **tx)
+            .await?;
+    Ok(Some((limit, reserved)))
+}
+
+fn clamp(v: i64) -> u32 {
+    u32::try_from(v.max(0)).unwrap_or(u32::MAX)
+}
+
+/// Checks a source allocation of `demand` against the locked budget row.
+fn source_fits(
+    cluster: &str,
+    budget: Option<(i32, i64)>,
+    demand: i32,
+) -> Result<(), AllocationRejection> {
+    let Some((budget, reserved)) = budget else {
+        return Err(AllocationRejection::NotConfigured {
+            message: format!("source cluster {cluster} has no configured budget"),
+        });
+    };
+    if reserved + i64::from(demand) > i64::from(budget) {
+        return Err(AllocationRejection::NoSourceQuota {
+            source_cluster_id: cluster.to_owned(),
+            reserved: clamp(reserved),
+            budget: clamp(budget.into()),
+            required: clamp(demand.into()),
+        });
+    }
+    Ok(())
+}
+
+fn worker_fits(
+    worker: &str,
+    budget: Option<(i32, i64)>,
+    reported: u32,
+) -> Result<(), AllocationRejection> {
+    let Some((limit, reserved)) = budget else {
+        return Err(AllocationRejection::NotConfigured {
+            message: format!("worker {worker} has no configured execution limit"),
+        });
+    };
+    let limit = i64::from(limit).min(i64::from(reported));
+    if reserved + 1 > limit {
+        return Err(AllocationRejection::NoWorkerCapacity {
+            reserved: clamp(reserved),
+            limit: clamp(limit),
+        });
+    }
+    Ok(())
+}
+
+fn stale(message: &str) -> AllocationRejection {
+    AllocationRejection::Stale { message: message.to_owned() }
+}
+
 fn decode(row: &PgRow) -> Result<PipelineRecord, StoreError> {
     let text = |name: &str| row.try_get::<String, _>(name).map_err(|_| corrupt(name));
     let id = PipelineId::new(text("id")?).map_err(|_| corrupt("id"))?;
@@ -217,6 +339,49 @@ fn decode(row: &PgRow) -> Result<PipelineRecord, StoreError> {
                 worker_id,
                 assignment_id: text("assignment_id")?,
                 assigned_at: row.try_get("assigned_at").map_err(|_| corrupt("assigned_at"))?,
+                origin: match text("assignment_origin")?.as_str() {
+                    "automatic" => AssignmentOrigin::Automatic,
+                    _ => AssignmentOrigin::Manual,
+                },
+            }),
+        };
+    let opt_text = |name: &str| row.try_get::<Option<String>, _>(name).map_err(|_| corrupt(name));
+    let resources = match opt_text("source_cluster_id")? {
+        None => None,
+        Some(source_cluster_id) => Some(Resources {
+            source_cluster_id,
+            slot_demand: units(row.try_get("slot_demand").map_err(|_| corrupt("slot_demand"))?)?,
+            basis: text("slot_demand_basis")?,
+        }),
+    };
+    let source_reservation = match opt_text("sr_cluster")? {
+        None => None,
+        Some(source_cluster_id) => Some(SourceReservation {
+            source_cluster_id,
+            slot_demand: units(row.try_get("sr_demand").map_err(|_| corrupt("sr_demand"))?)?,
+            reserved_at: row.try_get("sr_at").map_err(|_| corrupt("sr_at"))?,
+        }),
+    };
+    let execution_reservation = match opt_text("er_worker")? {
+        None => None,
+        Some(worker_id) => Some(ExecutionReservation {
+            worker_id,
+            incarnation: text("er_incarnation")?,
+            generation: generation(
+                row.try_get("er_generation").map_err(|_| corrupt("er_generation"))?,
+            )?,
+            origin: text("er_origin")?,
+            reserved_at: row.try_get("er_at").map_err(|_| corrupt("er_at"))?,
+        }),
+    };
+    let placement: Option<Json<serde_json::Value>> =
+        row.try_get("placement").map_err(|_| corrupt("placement"))?;
+    let queue =
+        match row.try_get::<Option<i64>, _>("queue_seq").map_err(|_| corrupt("queue_seq"))? {
+            None => None,
+            Some(seq) => Some(QueuePosition {
+                seq: generation(seq)?,
+                queued_at: row.try_get("queued_at").map_err(|_| corrupt("queued_at"))?,
             }),
         };
     let dispatch = match row
@@ -256,19 +421,29 @@ fn decode(row: &PgRow) -> Result<PipelineRecord, StoreError> {
         failure,
         assignment,
         dispatch,
+        resources,
+        source_reservation,
+        execution_reservation,
+        placement: placement.map(|Json(v)| v),
+        queue,
         created_at: row.try_get("created_at").map_err(|_| corrupt("created_at"))?,
         updated_at: row.try_get("updated_at").map_err(|_| corrupt("updated_at"))?,
     })
 }
 
 impl Catalog for PgStore {
-    async fn create(&self, definition: PipelineDefinition) -> Result<Created, StoreError> {
+    async fn create(
+        &self,
+        definition: PipelineDefinition,
+        resources: Option<Resources>,
+    ) -> Result<Created, StoreError> {
         let d = &definition;
+        let r = resources.as_ref();
         let sql = format!(
             "WITH p AS (INSERT INTO pipelines (id, etl_pipeline_id, publication, source_profile, \
              source_scope, state_profile, state_scope, destination_profile, destination_scope, \
-             destination_namespace, options) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *) \
+             destination_namespace, options, source_cluster_id, slot_demand, slot_demand_basis) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *) \
              SELECT {COLUMNS} FROM p {JOIN}"
         );
         let insert = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -283,11 +458,16 @@ impl Catalog for PgStore {
             .bind(&d.destination_scope)
             .bind(&d.destination_namespace)
             .bind(Json(&d.options))
+            .bind(r.map(|r| r.source_cluster_id.clone()))
+            .bind(r.map(|r| sql_units(r.slot_demand)))
+            .bind(r.map(|r| r.basis.clone()))
             .fetch_one(&self.pool);
         match self.bounded(insert).await {
             Ok(row) => Ok(Created::New(decode(&row)?)),
             Err(StoreError::Conflict(conflict)) => match self.fetch_optional(&d.id).await? {
-                Some(existing) if existing.definition == definition => {
+                Some(existing)
+                    if existing.definition == definition && existing.resources == resources =>
+                {
                     Ok(Created::Existing(existing))
                 }
                 Some(_) => Err(StoreError::Conflict(IdentityConflict::Id)),
@@ -315,7 +495,10 @@ impl Catalog for PgStore {
     ) -> Result<IntentChange, StoreError> {
         let sql = format!(
             "WITH p AS (UPDATE pipelines SET desired_state = $2, generation = generation + 1, \
-             updated_at = now() WHERE id = $1 AND desired_state <> $2 RETURNING *) \
+             updated_at = now(), \
+             queue_seq = CASE WHEN $2 = 'running' THEN nextval('pipeline_queue_seq') ELSE queue_seq END, \
+             queued_at = CASE WHEN $2 = 'running' THEN now() ELSE queued_at END \
+             WHERE id = $1 AND desired_state <> $2 RETURNING *) \
              SELECT {COLUMNS} FROM p {JOIN}"
         );
         let update = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -336,7 +519,8 @@ impl Catalog for PgStore {
         let expected = i64::try_from(expected_generation)
             .map_err(|_| StoreError::RetryRejected(RetryRejection::NotBlocked))?;
         let sql = format!(
-            "WITH p AS (UPDATE pipelines SET generation = generation + 1, updated_at = now() \
+            "WITH p AS (UPDATE pipelines SET generation = generation + 1, updated_at = now(), \
+             queue_seq = nextval('pipeline_queue_seq'), queued_at = now() \
              WHERE id = $1 AND generation = $2 AND desired_state = 'running' \
              AND failure_generation = $2 RETURNING *) SELECT {COLUMNS} FROM p {JOIN}"
         );
@@ -384,21 +568,60 @@ impl Catalog for PgStore {
         worker_id: &str,
         assignment_id: &str,
     ) -> Result<IntentChange, StoreError> {
-        let sql = format!(
-            "WITH p AS (UPDATE pipelines SET worker_id = $2, assignment_id = $3, \
-             assigned_at = now() WHERE id = $1 AND worker_id IS NULL \
-             AND desired_state = 'stopped' RETURNING *) SELECT {COLUMNS} FROM p {JOIN}"
-        );
-        let update = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let work = async {
+            let mut tx = self.pool.begin().await?;
+            // Cluster first, to keep the lock order source -> worker -> pipeline.
+            let cluster: Option<Option<String>> =
+                sqlx::query_scalar("SELECT source_cluster_id FROM pipelines WHERE id = $1")
+                    .bind(id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let budget = match cluster.flatten() {
+                Some(c) => Some((c.clone(), source_budget(&mut tx, &c).await?)),
+                None => None,
+            };
+            let Some(row) = lock_pipeline(&mut tx, id.as_str()).await? else {
+                return Ok(Err(None));
+            };
+            let bound: Option<String> = row.try_get("worker_id")?;
+            let desired: String = row.try_get("desired_state")?;
+            let demand: Option<i32> = row.try_get("slot_demand")?;
+            if bound.is_some() || desired != "stopped" {
+                return Ok(Err(None));
+            }
+            let (Some((cluster, budget)), Some(demand)) = (budget, demand) else {
+                return Ok(Err(Some(AssignRejection::MissingResources)));
+            };
+            if let Err(r) = source_fits(&cluster, budget, demand) {
+                return Ok(Err(Some(AssignRejection::Allocation(r))));
+            }
+            sqlx::query(
+                "UPDATE pipelines SET worker_id = $2, assignment_id = $3, assigned_at = now(), \
+                 assignment_origin = 'manual' WHERE id = $1",
+            )
             .bind(id.as_str())
             .bind(worker_id)
             .bind(assignment_id)
-            .fetch_optional(&self.pool);
-        if let Some(row) = self.bounded(update).await? {
-            return Ok(IntentChange { record: decode(&row)?, changed: true });
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO source_reservations (pipeline_id, source_cluster_id, slot_demand) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(id.as_str())
+            .bind(&cluster)
+            .bind(demand)
+            .execute(&mut *tx)
+            .await?;
+            let row = fetch_in(&mut tx, id.as_str()).await?;
+            tx.commit().await?;
+            Ok(Ok(row))
+        };
+        match self.bounded(work).await? {
+            Ok(Some(row)) => Ok(IntentChange { record: decode(&row)?, changed: true }),
+            Ok(None) | Err(None) => assign_outcome(self.get(id).await?, worker_id),
+            Err(Some(rejection)) => Err(StoreError::AssignRejected(rejection)),
         }
-        let current = self.get(id).await?;
-        assign_outcome(current, worker_id)
     }
 
     async fn record_dispatch(
@@ -415,6 +638,9 @@ impl Catalog for PgStore {
              FROM pipelines p JOIN workers w ON w.id = p.worker_id \
              WHERE p.id = $1 AND p.assignment_id = $2 AND p.worker_id = $3 \
              AND w.authorized_incarnation = $4 AND p.generation = $5 AND p.desired_state = $7 \
+             AND ($7 = 'stopped' OR EXISTS (SELECT 1 FROM execution_reservations er \
+                  WHERE er.pipeline_id = p.id AND er.worker_id = p.worker_id \
+                  AND er.incarnation = w.authorized_incarnation)) \
              ON CONFLICT (pipeline_id) DO UPDATE SET worker_id = EXCLUDED.worker_id, \
              incarnation = EXCLUDED.incarnation, generation = EXCLUDED.generation, \
              intent = EXCLUDED.intent, command_id = EXCLUDED.command_id, dispatched_at = now() \
@@ -466,21 +692,349 @@ impl Catalog for PgStore {
              recovery_reason = $4, recovered_at = now(), authorized_at = now() \
              WHERE id = $1 AND authorized_incarnation = $2 RETURNING {WORKER_COLUMNS}"
         );
-        let update = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(&r.worker_id)
-            .bind(&r.expected_incarnation)
-            .bind(&r.replacement_incarnation)
-            .bind(&r.reason)
-            .fetch_optional(&self.pool);
-        if let Some(row) = self.bounded(update).await? {
+        let work = async {
+            let mut tx = self.pool.begin().await?;
+            let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(&r.worker_id)
+                .bind(&r.expected_incarnation)
+                .bind(&r.replacement_incarnation)
+                .bind(&r.reason)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if row.is_some() {
+                // The old process is verified gone: its units carry over, one
+                // per binding, never alongside a second one.
+                sqlx::query(
+                    "UPDATE execution_reservations SET incarnation = $2 WHERE worker_id = $1",
+                )
+                .bind(&r.worker_id)
+                .bind(&r.replacement_incarnation)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            Ok(row)
+        };
+        if let Some(row) = self.bounded(work).await? {
             return Ok((decode_worker(&row)?, true));
         }
         let current = self.workers().await?.into_iter().find(|w| w.id == r.worker_id);
         recovery_outcome(current, r)
     }
 
+    async fn declare_resources(
+        &self,
+        id: &PipelineId,
+        resources: &Resources,
+    ) -> Result<IntentChange, StoreError> {
+        let work = async {
+            let mut tx = self.pool.begin().await?;
+            let updated = sqlx::query(
+                "UPDATE pipelines SET source_cluster_id = $2, slot_demand = $3, \
+                 slot_demand_basis = $4 WHERE id = $1 AND source_cluster_id IS NULL",
+            )
+            .bind(id.as_str())
+            .bind(&resources.source_cluster_id)
+            .bind(sql_units(resources.slot_demand))
+            .bind(&resources.basis)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1;
+            if updated {
+                sqlx::query(
+                    "INSERT INTO source_reservations (pipeline_id, source_cluster_id, slot_demand) \
+                     SELECT id, source_cluster_id, slot_demand FROM pipelines \
+                     WHERE id = $1 AND worker_id IS NOT NULL ON CONFLICT DO NOTHING",
+                )
+                .bind(id.as_str())
+                .execute(&mut *tx)
+                .await?;
+            }
+            let row = fetch_in(&mut tx, id.as_str()).await?;
+            tx.commit().await?;
+            Ok((updated, row))
+        };
+        let (updated, row) = self.bounded(work).await?;
+        let record = decode(&row.ok_or_else(|| StoreError::NotFound(id.clone()))?)?;
+        declare_outcome(record, resources, updated)
+    }
+
+    async fn sync_budgets(&self, budgets: &Budgets) -> Result<(), StoreError> {
+        let work = async {
+            let mut tx = self.pool.begin().await?;
+            let clusters: Vec<&String> = budgets.sources.keys().collect();
+            sqlx::query("DELETE FROM source_budgets WHERE NOT (cluster_id = ANY($1))")
+                .bind(&clusters)
+                .execute(&mut *tx)
+                .await?;
+            for (cluster, budget) in &budgets.sources {
+                sqlx::query(
+                    "INSERT INTO source_budgets (cluster_id, managed_slot_budget, revision) \
+                     VALUES ($1, $2, $3) ON CONFLICT (cluster_id) DO UPDATE SET \
+                     managed_slot_budget = EXCLUDED.managed_slot_budget, \
+                     revision = EXCLUDED.revision, updated_at = now()",
+                )
+                .bind(cluster)
+                .bind(sql_units(*budget))
+                .bind(&budgets.revision)
+                .execute(&mut *tx)
+                .await?;
+            }
+            let workers: Vec<&String> = budgets.workers.keys().collect();
+            sqlx::query("DELETE FROM worker_budgets WHERE NOT (worker_id = ANY($1))")
+                .bind(&workers)
+                .execute(&mut *tx)
+                .await?;
+            for (worker, limit) in &budgets.workers {
+                sqlx::query(
+                    "INSERT INTO worker_budgets (worker_id, execution_limit, revision) \
+                     VALUES ($1, $2, $3) ON CONFLICT (worker_id) DO UPDATE SET \
+                     execution_limit = EXCLUDED.execution_limit, \
+                     revision = EXCLUDED.revision, updated_at = now()",
+                )
+                .bind(worker)
+                .bind(sql_units(*limit))
+                .bind(&budgets.revision)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await
+        };
+        self.bounded(work).await
+    }
+
+    async fn budgets(&self) -> Result<Budgets, StoreError> {
+        let sources = self
+            .bounded(
+                sqlx::query("SELECT cluster_id, managed_slot_budget, revision FROM source_budgets")
+                    .fetch_all(&self.pool),
+            )
+            .await?;
+        let workers = self
+            .bounded(
+                sqlx::query("SELECT worker_id, execution_limit, revision FROM worker_budgets")
+                    .fetch_all(&self.pool),
+            )
+            .await?;
+        let mut budgets = Budgets::default();
+        for row in &sources {
+            budgets.revision = row.try_get("revision").map_err(|_| corrupt("revision"))?;
+            budgets.sources.insert(
+                row.try_get("cluster_id").map_err(|_| corrupt("cluster_id"))?,
+                units(row.try_get("managed_slot_budget").map_err(|_| corrupt("budget"))?)?,
+            );
+        }
+        for row in &workers {
+            budgets.revision = row.try_get("revision").map_err(|_| corrupt("revision"))?;
+            budgets.workers.insert(
+                row.try_get("worker_id").map_err(|_| corrupt("worker_id"))?,
+                units(row.try_get("execution_limit").map_err(|_| corrupt("limit"))?)?,
+            );
+        }
+        Ok(budgets)
+    }
+
+    async fn place(&self, p: &Placement) -> Result<PlaceOutcome, StoreError> {
+        let id = p.pipeline_id.as_str();
+        let work = async {
+            let mut tx = self.pool.begin().await?;
+            let cluster: Option<Option<String>> =
+                sqlx::query_scalar("SELECT source_cluster_id FROM pipelines WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(Some(cluster)) = cluster else {
+                return Ok(Err(stale("pipeline missing or without a resource declaration")));
+            };
+            let source = source_budget(&mut tx, &cluster).await?;
+            let worker = worker_budget(&mut tx, &p.worker_id).await?;
+            let Some(row) = lock_pipeline(&mut tx, id).await? else {
+                return Ok(Err(stale("pipeline deleted")));
+            };
+            let bound: Option<String> = row.try_get("worker_id")?;
+            let desired: String = row.try_get("desired_state")?;
+            let current_gen: i64 = row.try_get("generation")?;
+            let failed: Option<i64> = row.try_get("failure_generation")?;
+            let demand: i32 = row.try_get("slot_demand")?;
+            let current: Option<String> = row.try_get("source_cluster_id")?;
+            if bound.is_some() {
+                return Ok(Err(stale("already bound")));
+            }
+            if desired != "running" || current_gen != sql_generation(p.expected_generation) {
+                return Ok(Err(stale("intent changed since the decision")));
+            }
+            if failed == Some(current_gen) {
+                return Ok(Err(stale("current generation is blocked by a terminal failure")));
+            }
+            if current.as_deref() != Some(cluster.as_str()) {
+                return Ok(Err(stale("resource declaration changed")));
+            }
+            let authorized: Option<String> =
+                sqlx::query_scalar("SELECT authorized_incarnation FROM workers WHERE id = $1")
+                    .bind(&p.worker_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if authorized.as_deref() != Some(p.incarnation.as_str()) {
+                return Ok(Err(AllocationRejection::NotAuthorized));
+            }
+            if let Err(r) = source_fits(&cluster, source, demand) {
+                return Ok(Err(r));
+            }
+            if let Err(r) = worker_fits(&p.worker_id, worker, p.reported_limit) {
+                return Ok(Err(r));
+            }
+            sqlx::query(
+                "UPDATE pipelines SET worker_id = $2, assignment_id = $3, assigned_at = now(), \
+                 assignment_origin = 'automatic', placement = $4 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(&p.worker_id)
+            .bind(&p.assignment_id)
+            .bind(Json(&p.decision))
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO source_reservations (pipeline_id, source_cluster_id, slot_demand) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(id)
+            .bind(&cluster)
+            .bind(demand)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO execution_reservations (pipeline_id, worker_id, incarnation, \
+                 generation, origin) VALUES ($1, $2, $3, $4, 'placement')",
+            )
+            .bind(id)
+            .bind(&p.worker_id)
+            .bind(&p.incarnation)
+            .bind(current_gen)
+            .execute(&mut *tx)
+            .await?;
+            let row = fetch_in(&mut tx, id).await?;
+            tx.commit().await?;
+            Ok(Ok(row))
+        };
+        match self.bounded(work).await? {
+            Ok(Some(row)) => Ok(PlaceOutcome::Placed(Box::new(decode(&row)?))),
+            Ok(None) => Err(StoreError::NotFound(p.pipeline_id.clone())),
+            Err(rejection) => Ok(PlaceOutcome::Rejected(rejection)),
+        }
+    }
+
+    async fn admit(&self, a: &Admission) -> Result<AdmitOutcome, StoreError> {
+        let id = a.pipeline_id.as_str();
+        let work = async {
+            let mut tx = self.pool.begin().await?;
+            let worker = worker_budget(&mut tx, &a.worker_id).await?;
+            let Some(row) = lock_pipeline(&mut tx, id).await? else {
+                return Ok(AdmitOutcome::Rejected(stale("pipeline deleted")));
+            };
+            let bound: Option<String> = row.try_get("worker_id")?;
+            let assignment: Option<String> = row.try_get("assignment_id")?;
+            let desired: String = row.try_get("desired_state")?;
+            let current_gen: i64 = row.try_get("generation")?;
+            let failed: Option<i64> = row.try_get("failure_generation")?;
+            if bound.as_deref() != Some(a.worker_id.as_str())
+                || assignment.as_deref() != Some(a.assignment_id.as_str())
+            {
+                return Ok(AdmitOutcome::Rejected(stale("binding changed")));
+            }
+            if desired != "running"
+                || current_gen != sql_generation(a.generation)
+                || failed == Some(current_gen)
+            {
+                return Ok(AdmitOutcome::Rejected(stale("intent changed or blocked")));
+            }
+            let held: Option<String> = sqlx::query_scalar(
+                "SELECT source_cluster_id FROM source_reservations WHERE pipeline_id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if held.is_none() {
+                return Ok(AdmitOutcome::Rejected(AllocationRejection::NotConfigured {
+                    message: "the binding holds no source reservation; declare its resources"
+                        .into(),
+                }));
+            }
+            let authorized: Option<String> =
+                sqlx::query_scalar("SELECT authorized_incarnation FROM workers WHERE id = $1")
+                    .bind(&a.worker_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if authorized.as_deref() != Some(a.incarnation.as_str()) {
+                return Ok(AdmitOutcome::Rejected(AllocationRejection::NotAuthorized));
+            }
+            let retained = sqlx::query(
+                "UPDATE execution_reservations SET generation = $2 \
+                 WHERE pipeline_id = $1 AND worker_id = $3",
+            )
+            .bind(id)
+            .bind(current_gen)
+            .bind(&a.worker_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1;
+            if retained {
+                tx.commit().await?;
+                return Ok(AdmitOutcome::AlreadyReserved);
+            }
+            if let Err(r) = worker_fits(&a.worker_id, worker, a.reported_limit) {
+                return Ok(AdmitOutcome::Rejected(r));
+            }
+            sqlx::query(
+                "INSERT INTO execution_reservations (pipeline_id, worker_id, incarnation, \
+                 generation, origin) VALUES ($1, $2, $3, $4, 'admission')",
+            )
+            .bind(id)
+            .bind(&a.worker_id)
+            .bind(&a.incarnation)
+            .bind(current_gen)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(AdmitOutcome::Reserved)
+        };
+        self.bounded(work).await
+    }
+
+    async fn release_execution(
+        &self,
+        id: &PipelineId,
+        generation: u64,
+    ) -> Result<bool, StoreError> {
+        let delete = sqlx::query(
+            "DELETE FROM execution_reservations e USING pipelines p \
+             WHERE e.pipeline_id = p.id AND p.id = $1 AND p.generation = $2 \
+             AND (p.desired_state = 'stopped' OR p.failure_generation = $2)",
+        )
+        .bind(id.as_str())
+        .bind(sql_generation(generation))
+        .execute(&self.pool);
+        Ok(self.bounded(delete).await?.rows_affected() == 1)
+    }
+
     async fn ping(&self) -> Result<(), StoreError> {
         self.bounded(sqlx::query("SELECT 1").execute(&self.pool)).await.map(|_| ())
+    }
+}
+
+pub(crate) fn declare_outcome(
+    record: PipelineRecord,
+    resources: &Resources,
+    updated: bool,
+) -> Result<IntentChange, StoreError> {
+    match &record.resources {
+        Some(r) if r == resources => Ok(IntentChange { record, changed: updated }),
+        Some(r) => Err(StoreError::ResourcesRejected(format!(
+            "already declared as {} slot unit(s) on {}; declarations are immutable",
+            r.slot_demand, r.source_cluster_id
+        ))),
+        None => Err(StoreError::ResourcesRejected("declaration was not stored".into())),
     }
 }
 

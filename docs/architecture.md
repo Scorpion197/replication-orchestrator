@@ -1,9 +1,73 @@
-# Architecture (Milestones 1-3)
+# Architecture (Milestones 1-4)
 
 This document describes what is implemented now. It will change as later
-milestones land. The first part covers the M2 control plane; the rest
-describes the M1 worker runtime it drives, which is unchanged apart from the
-small additions listed under "Runtime boundary".
+milestones land. It starts with the newest layer (M4 placement), then M3
+distributed execution and the M2 control plane; the rest describes the M1
+worker runtime, which is unchanged apart from the small additions listed
+under "Runtime boundary".
+
+## Replication-aware placement (Milestone 4)
+
+```text
+ start intent ──► queue (FIFO, durable queue_seq)
+                      │ scheduler pass: snapshot -> ro_scheduler::place -> store.place
+                      ▼
+   one transaction: binding + source reservation + execution reservation
+                      │
+ per-worker reconciler: admit (bound pipelines) -> record dispatch -> ApplyIntent
+                      │
+ fresh ordered observation of absence -> release execution reservation
+```
+
+- **Two kinds of budget.**
+  - Source clusters: `[source_clusters.<id>]` gives a `managed_slot_budget` in logical slot units and the source profiles that reach the cluster.
+  - Workers: `max_executions` per roster entry. The effective limit is `min(configured, freshly reported)`.
+- **Resource declaration.**
+  - Each pipeline declares `slot_demand` or `tables` (demand = 1 apply + min(tables, `max_table_sync_workers`)).
+  - It is stored once, next to the immutable definition.
+- **Two kinds of reservation.**
+  - Source reservation: one per binding, for the binding's whole life. Never released in M4.
+  - Execution reservation: zero or one per binding, while an execution may exist or a start may be in flight.
+- **Policy** (`crates/scheduler`, pure):
+  - Hard filters: worker blocked, missing profiles, no capacity, source quota.
+  - Score: lowest projected utilization `(reserved+1)/limit`, exact. Ties broken by worker id.
+  - `plan()` charges each placement to the snapshot, so a batch stays consistent.
+- **Scheduler loop** (`scheduling.rs`).
+  - First it synchronizes the configured budgets into the store.
+  - Each pass reads the catalog and the fleet snapshot, and walks the FIFO queue of unbound running intents. A rotating window of `scan_limit` entries means skipped entries do not block later ones.
+  - It commits at most `max_placements_per_pass` placements.
+  - Waits (`waiting_for_source_budget`, `no_eligible_worker`, ...) are kept in memory and shown in status.
+- **Admission.** For a bound pipeline, the reconciler reserves the execution unit on its own worker (`admit`) before recording a start dispatch. It never relocates the pipeline.
+  - `record_dispatch` for a start also requires a matching reservation.
+- **Release.** `assess()` sets `release` only on ordered evidence:
+  - Stopped, and nothing ever dispatched to this incarnation.
+  - Or the stop recognized at this generation, with confirmed cleanup.
+  - Or a durable terminal failure with confirmed cleanup.
+  - The store deletes the reservation only if the generation is still current.
+- **Lock order** in every allocation transaction: source budget row, then worker budget row, then pipeline row.
+- **Inconsistency.** A live execution without a reservation blocks new work on that worker (`resource_accounting_inconsistent`). The execution is never stopped automatically.
+- **Catalog additions** (migration `0003`):
+  - `pipelines`: resource declaration, `assignment_origin`, placement decision JSON, `queue_seq` and `queued_at`.
+  - New tables: `source_budgets`, `worker_budgets`, `source_reservations` and `execution_reservations`.
+
+### Synthetic policy measurements
+
+`cargo run --release -p ro-scheduler --example bench`
+
+Setup:
+- Apple M1, rustc 1.100.1, release build, best of 20 runs.
+- 8 source clusters with budget pipelines/2 each. Every worker resolves 6 of 8 source profiles.
+- Worker limits 4-16; 1 in 20 workers is stale. Slot demand 1-5.
+
+| Pipelines | Workers | Placed | No fit | Whole `plan()` | Per decision |
+| --- | --- | --- | --- | --- | --- |
+| 100 | 10 | 95 | 5 | 0.17 ms | 1.7 µs |
+| 100 | 100 | 97 | 3 | 1.1 ms | 10.9 µs |
+| 1,000 | 10 | 103 | 897 | 1.1 ms | 1.1 µs |
+| 1,000 | 100 | 970 | 30 | 6.8 ms | 6.8 µs |
+
+- A linear scan of the candidates per decision is fast enough. Nothing is optimized.
+- This is the pure policy only. It is not end-to-end scheduling latency and not ETL throughput.
 
 ## Distributed execution (Milestone 3)
 

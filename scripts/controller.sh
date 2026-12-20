@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the controller (API on 127.0.0.1:8080). Logs go to /tmp/ro-controller.log.
-# It never runs pipelines itself: start the workers with scripts/agent.sh a|b.
+# It never runs pipelines itself: start the workers with scripts/agent.sh a|b|c.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 set -a; source config/local.env.example; set +a

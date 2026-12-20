@@ -71,6 +71,40 @@ The workspace repeats ETL's `[patch.crates-io]` entries for `sqlx-core` and
 `sqlx-postgres`: Cargo only applies patches from the root workspace, so every
 downstream workspace has to repeat them.
 
+## Quick start: automatic placement (M4)
+
+```sh
+./scripts/setup.sh            # also prepares the second source cluster (pg-west, :5443)
+./scripts/agent.sh a          # worker-a: pg-east, limit 2
+./scripts/agent.sh b          # worker-b: pg-east + pg-west, limit 2
+./scripts/agent.sh c          # worker-c: pg-west, limit 1
+./scripts/controller.sh
+```
+
+In a fifth terminal:
+
+```sh
+./scripts/cp.sh create orders && ./scripts/cp.sh start orders              # no assign: placed automatically
+./scripts/cp.sh create orders west && ./scripts/cp.sh start west-orders    # pg-west pipeline
+./scripts/cp.sh status        # origin=automatic, units=exec
+./scripts/cp.sh workers       # reserved/effective limit, capabilities
+./scripts/cp.sh budgets       # slot units per source cluster
+./scripts/cp.sh queue         # running intents still waiting, with reasons
+```
+
+- Each pipeline declares `tables` (or `slot_demand`). Each source cluster has a `managed_slot_budget` in `config/controller.toml`.
+- Stopping a pipeline frees its worker unit, but not its source quota.
+- Full walkthrough: [docs/manual-testing-m4.md](docs/manual-testing-m4.md). Design: [architecture](docs/architecture.md#replication-aware-placement-milestone-4) and [decisions](docs/decisions.md#answers-to-m4-spec-15).
+- M3 manual binding (`cp.sh assign`) still works. It is checked against quota and worker profiles.
+
+API additions:
+
+| Method and path | Purpose |
+| --- | --- |
+| `PUT /v1/pipelines/{id}/resources` | Declare `slot_demand` or `tables` once (pipelines from before M4) |
+| `GET /v1/source-budgets` | Budget, reserved and available slot units per cluster |
+| `GET /v1/scheduling/queue?limit=` | Unbound or unadmitted running intents, in queue order |
+
 ## Quick start: controller + two workers (M3)
 
 ```sh
@@ -261,9 +295,11 @@ cargo test --workspace                     # unit, agent (W*), distributed (C02.
 # Database-backed suites, excluded from the default run:
 docker compose up -d --wait
 cargo test -p ro-worker --test etl_integration -- --ignored                 # M1 IT-01..IT-09
-cargo test -p ro-store --test pg -- --ignored                               # DB-01..DB-07, C01
+cargo test -p ro-store --test pg -- --ignored                               # DB-01..DB-07, C01, M4 C01..C06/C24/C25
 cargo test -p ro-controller --test api_pg -- --ignored                      # DB-08..DB-11
 cargo test -p ro-controller --test e2e -- --ignored --test-threads=2        # M3 E01..E12
+cargo test -p ro-controller --test e2e_m4 -- --ignored --test-threads=2     # M4 E01..E10 (two clusters)
+cargo run --release -p ro-scheduler --example bench                          # policy timings
 ```
 
 The controller and store tests create one throwaway orchestration database per test on
@@ -281,9 +317,11 @@ the `RO_*_PASSWORD` variables.
 
 Results on the reference machine (observations, not performance claims):
 
-- `cargo test --workspace` passes 79 tests and ignores 29.
+- `cargo test --workspace` passes 118 tests and ignores 42.
+- The placement suite (22 tests) takes about 0.3 s, and the scheduler policy suite (14 tests) is instant.
 - The distributed suite (23 tests) takes about 0.4 s. The agent suite (14 tests) takes about 0.1 s.
-- The store suite passes 8 of 8 in about 2 s, and api_pg passes 4 of 4 in about 1.6 s.
+- The store suite passes 16 of 16 in about 2.5 s, and api_pg passes 4 of 4 in about 1.6 s.
+- The M4 end-to-end suite passes 5 of 5 in about 26 s, with two source clusters and three workers.
 - The M3 end-to-end suite passes 8 of 8 tests, covering E01-E12, in about 36 s.
   - It spawns real `ro-worker serve` and `ro-controller` processes.
   - It cuts links with an in-test TCP proxy.
@@ -302,9 +340,10 @@ keeps volumes, slots and ETL state, so the next start resumes.
 
 Full list in [docs/guarantees.md](docs/guarantees.md#known-limitations).
 
-- **Single controller, static bindings.**
+- **Single controller, bindings never move.**
   - Run one `ro-controller`.
-  - A pipeline is bound once, while stopped, and never moved automatically.
+  - A pipeline is bound once, manually or by placement, and never moved.
+  - Slot budgets are logical quotas from configuration. They are not observed slots.
   - Do not run an M1 `ro-worker run` with the same ETL identities.
 - **No fencing.**
   - Recovery trusts the operator's statement that the old process is gone.

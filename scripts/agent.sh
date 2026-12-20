@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Runs a managed worker: scripts/agent.sh a|b [--break-alt-state]
-# worker-a listens on 127.0.0.1:50061, worker-b on :50062. Logs: /tmp/ro-worker-<a|b>.log
+# Runs a managed worker: scripts/agent.sh a|b|c [--break-alt-state]
+# worker-a listens on 127.0.0.1:50061, worker-b on :50062, worker-c on :50063.
+# Logs: /tmp/ro-worker-<a|b|c>.log
 #   --break-alt-state   give the `etl-state-alt` profile a wrong password
 set -euo pipefail
 cd "$(dirname "$0")/.."
 name=${1:-}
-case "$name" in a|b) ;; *) sed -n '2,4p' "$0"; exit 2 ;; esac
+case "$name" in a|b|c) ;; *) sed -n '2,5p' "$0"; exit 2 ;; esac
 set -a; source config/local.env.example; set +a
 if [ "${2:-}" = "--break-alt-state" ]; then
   export RO_STATE_ALT_PASSWORD=wrong-password

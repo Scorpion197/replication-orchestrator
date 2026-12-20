@@ -3,13 +3,14 @@ use std::{sync::Arc, time::Duration};
 use chrono::Utc;
 use futures_util::{StreamExt, stream};
 use ro_protocol::{ApplyOutcome, Intent, IntentCommand, WorkerApi};
-use ro_store::{Catalog, Dispatch, PipelineRecord, StoreError};
+use ro_store::{Admission, AdmitOutcome, Catalog, Dispatch, PipelineRecord, StoreError};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
     assess::Action,
     fleet::{WorkerSlot, WorkerState},
+    scheduling::{self, Wait},
     service::{Controller, desired},
 };
 
@@ -73,16 +74,44 @@ pub async fn pass<S: Catalog, W: WorkerApi>(
 ) -> Result<(), StoreError> {
     let records = controller.store.list().await?;
     let state = slot.state();
+    let account = scheduling::worker_account(
+        &controller.placement,
+        &slot.id,
+        &state,
+        &records,
+        controller.settings.stale_after(),
+    );
+    if let Some(m) = &account.inconsistent {
+        warn!(worker_id = %slot.id, inconsistency = %m,
+            "executions without a reservation; new admissions on this worker are blocked");
+    }
     let mut planned = Vec::new();
+    let mut releases = Vec::new();
     for record in records {
         if record.assignment.as_ref().is_none_or(|a| a.worker_id != slot.id) {
             continue;
         }
         let assessment = controller.assess(&record, Some(&state));
         debug!(pipeline_id = %record.id(), worker_id = %slot.id, reason = assessment.reason,
-            action = ?assessment.action, "assessed");
+            action = ?assessment.action, release = assessment.release, "assessed");
+        if assessment.release && record.execution_reservation.is_some() {
+            releases.push((record.id().clone(), record.generation));
+        }
         planned.push((record, assessment.action));
     }
+    for (id, generation) in releases {
+        match controller.store.release_execution(&id, generation).await {
+            Ok(true) => {
+                info!(pipeline_id = %id, worker_id = %slot.id, generation,
+                    "execution unit released; binding and source quota retained");
+                controller.wake();
+            }
+            Ok(false) => debug!(pipeline_id = %id, generation, "release superseded; unit kept"),
+            Err(err) => warn!(pipeline_id = %id, generation, error = %err,
+                "release not recorded; the unit stays reserved"),
+        }
+    }
+    let inconsistent = account.inconsistent.as_deref();
     // Stops and failure records first, concurrently; then starts, oldest intent first.
     let (mut starts, others): (Vec<_>, Vec<_>) = planned
         .into_iter()
@@ -90,15 +119,15 @@ pub async fn pass<S: Catalog, W: WorkerApi>(
         .partition(|(_, action)| *action == Action::Dispatch(Intent::Running));
     stream::iter(others)
         .for_each_concurrent(controller.settings.action_concurrency, |(record, action)| {
-            act(controller, slot, &state, record, action)
+            act(controller, slot, &state, record, action, inconsistent)
         })
         .await;
-    starts.sort_by(|(a, _), (b, _)| (a.updated_at, a.id()).cmp(&(b.updated_at, b.id())));
+    starts.sort_by(|(a, _), (b, _)| scheduling::queue_key(a).cmp(&scheduling::queue_key(b)));
     for (record, action) in starts {
         if cancel.is_cancelled() {
             break;
         }
-        act(controller, slot, &state, record, action).await;
+        act(controller, slot, &state, record, action, inconsistent).await;
     }
     Ok(())
 }
@@ -109,11 +138,19 @@ async fn act<S: Catalog, W: WorkerApi>(
     state: &WorkerState,
     record: PipelineRecord,
     action: Action,
+    inconsistent: Option<&str>,
 ) {
     let id = record.id();
     match action {
         Action::None => {}
-        Action::Dispatch(intent) => dispatch(controller, slot, state, &record, intent).await,
+        Action::Dispatch(intent) => {
+            if intent == Intent::Running
+                && !admit(controller, slot, state, &record, inconsistent).await
+            {
+                return;
+            }
+            dispatch(controller, slot, state, &record, intent).await;
+        }
         Action::RecordFailure(marker) => {
             let generation = marker.generation;
             match controller.store.record_failure(id, &marker).await {
@@ -125,6 +162,71 @@ async fn act<S: Catalog, W: WorkerApi>(
                 Err(err) => warn!(pipeline_id = %id, generation, error = %err,
                     "terminal failure not yet durable; starts stay suppressed"),
             }
+        }
+    }
+}
+
+/// Reserves the binding's execution unit on its own worker before any start.
+/// Never relocates: a full worker means waiting.
+async fn admit<S: Catalog, W: WorkerApi>(
+    controller: &Controller<S, W>,
+    slot: &WorkerSlot<W>,
+    state: &WorkerState,
+    record: &PipelineRecord,
+    inconsistent: Option<&str>,
+) -> bool {
+    let id = record.id();
+    let generation = record.generation;
+    let (Some(assignment), Some(info)) = (&record.assignment, &state.info) else {
+        return false;
+    };
+    if let Some(m) = inconsistent {
+        controller.waits.set(
+            id,
+            Wait::admission(
+                "resource_accounting_inconsistent",
+                format!("worker {} reports {m}; review before new starts", slot.id),
+                generation,
+            ),
+        );
+        return false;
+    }
+    let held = record.execution_reservation.as_ref().is_some_and(|e| {
+        e.worker_id == slot.id && e.incarnation == info.incarnation && e.generation == generation
+    });
+    if held {
+        return true;
+    }
+    let admission = Admission {
+        pipeline_id: id.clone(),
+        assignment_id: assignment.assignment_id.clone(),
+        worker_id: slot.id.clone(),
+        incarnation: info.incarnation.clone(),
+        generation,
+        reported_limit: u32::try_from(info.max_active_executions).unwrap_or(u32::MAX),
+    };
+    match controller.store.admit(&admission).await {
+        Ok(AdmitOutcome::Reserved) => {
+            controller.waits.clear(id);
+            info!(pipeline_id = %id, worker_id = %slot.id, incarnation = %info.incarnation,
+                generation, "execution unit reserved on the bound worker");
+            true
+        }
+        Ok(AdmitOutcome::AlreadyReserved) => {
+            controller.waits.clear(id);
+            true
+        }
+        Ok(AdmitOutcome::Rejected(rejection)) => {
+            debug!(pipeline_id = %id, worker_id = %slot.id, generation, rejection = %rejection,
+                "admission refused; waiting on the bound worker");
+            controller
+                .waits
+                .set(id, scheduling::rejection_wait("admission", &rejection, generation));
+            false
+        }
+        Err(err) => {
+            warn!(pipeline_id = %id, generation, error = %err, "admission not recorded; not started");
+            false
         }
     }
 }

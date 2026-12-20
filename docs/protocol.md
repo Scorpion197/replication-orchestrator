@@ -7,7 +7,7 @@ The workers serve it with Tonic.
 
 | RPC | Purpose |
 | --- | --- |
-| `DescribeWorker` | Returns the worker id, incarnation, protocol version, capacity and draining flag. |
+| `DescribeWorker` | Returns the worker id, incarnation, protocol version, capacity, draining flag and, since M4, the names of the source, destination and state profiles it can resolve (names only, no endpoints or secrets). |
 | `ListExecutions` | Returns the complete inventory: one entry per tracked pipeline (watermark, status, last error, cleanup state), plus a sequence number. |
 | `ApplyIntent` | Applies one idempotent command: pipeline, assignment id, worker id, incarnation, generation, intent (running or stopped), command id and definition. |
 

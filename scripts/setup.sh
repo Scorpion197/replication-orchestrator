@@ -8,4 +8,10 @@ docker compose up -d --wait
 cargo build -q -p ro-worker -p ro-controller
 ./target/debug/ro-worker prepare-source --config config/demo.toml \
   --admin-user postgres --admin-password-env RO_SOURCE_ADMIN_PASSWORD 2>/dev/null
+# The second source cluster (source-west, port 5443) has the same tables.
+west=$(mktemp)
+sed 's/port = 5440/port = 5443/' config/demo.toml > "$west"
+./target/debug/ro-worker prepare-source --config "$west" \
+  --admin-user postgres --admin-password-env RO_SOURCE_ADMIN_PASSWORD 2>/dev/null
+rm -f "$west"
 echo "Setup done."

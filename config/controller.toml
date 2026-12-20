@@ -1,4 +1,4 @@
-# Controller (M3) for the local Docker Compose stack. No credentials here:
+# Controller (M4) for the local Docker Compose stack. No credentials here:
 # passwords are environment references (config/local.env.example).
 # Pipelines are created through the API and stored in the orchestration database.
 
@@ -30,18 +30,47 @@ connect_timeout_ms = 2000
 statement_timeout_ms = 3000
 max_connections = 8
 
+# Automatic placement of running, unbound pipelines.
+[scheduler]
+interval_ms = 1000
+scan_limit = 1000
+max_placements_per_pass = 16
+
+# Canonical source clusters and their managed slot budgets: logical units the
+# orchestrator may reserve (1 apply + table-sync slots per pipeline), not
+# observed slots. Every source profile of a cluster shares its budget.
+[source_clusters.pg-east]
+managed_slot_budget = 6
+profiles = ["source-local"]
+
+[source_clusters.pg-west]
+managed_slot_budget = 6
+profiles = ["source-west"]
+
 # Static roster. An endpoint is only an address: the worker must answer with
-# this id, and its process incarnation must be authorized.
+# this id, and its process incarnation must be authorized. `max_executions` is
+# the configured execution limit; the effective one is also capped by the
+# worker's own reported limit.
 # worker-a is reached through Toxiproxy (docker compose service `toxiproxy`,
 # 127.0.0.1:50071 -> worker-a on :50061) so its management link alone can be
 # cut: scripts/partition.sh off|on.
 [[workers]]
 id = "worker-a"
 endpoint = "http://127.0.0.1:50071"
+max_executions = 2
 
 [[workers]]
 id = "worker-b"
 endpoint = "http://127.0.0.1:50062"
+max_executions = 2
+
+# Capabilities come from each worker's own profiles: worker-a has pg-east only,
+# worker-b both clusters, worker-c pg-west only.
+# worker-c reports a limit of 2 but is configured for 1: effective limit 1.
+[[workers]]
+id = "worker-c"
+endpoint = "http://127.0.0.1:50063"
+max_executions = 1
 
 # Defaults for pipelines created without `options`.
 [pipeline_defaults]
@@ -57,6 +86,14 @@ memory_backpressure = { enabled = false }
 [profiles.source.source-local]
 host = "localhost"
 port = 5440
+database = "source_db"
+user = "replicator"
+password = { env = "RO_SOURCE_PASSWORD" }
+
+# Second source cluster (docker compose service `source-west`).
+[profiles.source.source-west]
+host = "localhost"
+port = 5443
 database = "source_db"
 user = "replicator"
 password = { env = "RO_SOURCE_PASSWORD" }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/common", "crates/protocol", "crates/replication", "crates/worker", "crates/store", "crates/controller"]
+members = ["crates/common", "crates/protocol", "crates/replication", "crates/scheduler", "crates/worker", "crates/store", "crates/controller"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,7 @@ publish = false
 ro-common = { path = "crates/common" }
 ro-protocol = { path = "crates/protocol" }
 ro-replication = { path = "crates/replication" }
+ro-scheduler = { path = "crates/scheduler" }
 ro-store = { path = "crates/store" }
 ro-worker = { path = "crates/worker" }
 

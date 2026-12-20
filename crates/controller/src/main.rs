@@ -1,7 +1,9 @@
 use std::{collections::BTreeSet, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
 use ro_common::{EnvSecrets, SecretRef, SecretResolver};
-use ro_controller::{AppConfig, ControlPlane, Controller, Fleet, PlaneOptions, Profiles};
+use ro_controller::{
+    AppConfig, ControlPlane, Controller, Fleet, PlaneOptions, Profiles, scheduling::PlacementConfig,
+};
 use ro_protocol::GrpcWorker;
 use ro_replication::etl_runtime::prepare_source;
 use ro_store::{PgStore, StoreError};
@@ -176,12 +178,18 @@ async fn run(config: AppConfig) -> ExitCode {
     if config.workers.is_empty() {
         warn!("the worker roster is empty; pipelines cannot be assigned or executed");
     }
-    let controller = Arc::new(Controller::new(
-        store.clone(),
-        fleet,
-        Arc::new(Profiles::from_config(&config)),
-        config.controller.clone(),
-    ));
+    if config.source_clusters.is_empty() {
+        warn!("no source clusters are configured; new pipelines cannot be declared or placed");
+    }
+    let controller = Arc::new(
+        Controller::new(
+            store.clone(),
+            fleet,
+            Arc::new(Profiles::from_config(&config)),
+            config.controller.clone(),
+        )
+        .with_placement(PlacementConfig::from_config(&config)),
+    );
     let plane = match ControlPlane::start(
         controller,
         PlaneOptions { listen: Some(config.controller.listen), reconcile: true },

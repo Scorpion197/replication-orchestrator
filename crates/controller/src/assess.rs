@@ -36,6 +36,7 @@ pub enum Condition {
     Pending,
     WaitingForCapacity,
     WaitingForAssignment,
+    WaitingForSourceBudget,
     Blocked,
     Unknown,
 }
@@ -55,6 +56,9 @@ pub struct Assessment {
     pub reason: &'static str,
     pub detail: Option<String>,
     pub action: Action,
+    /// The execution unit can be released: ordered evidence shows nothing of
+    /// this generation runs and no start can still arrive.
+    pub release: bool,
 }
 
 /// What the controller currently knows about the pipeline's worker.
@@ -85,6 +89,9 @@ pub struct Inputs<'a> {
     pub placement: Placement<'a>,
     /// Why the stored definition cannot currently be executed, if it cannot.
     pub definition_error: Option<&'a str>,
+    /// Why new starts are withheld (resources, worker accounting). Never
+    /// blocks stops.
+    pub start_blocker: Option<(&'static str, &'a str)>,
 }
 
 pub fn run_label(incarnation: &str, run_id: RunId) -> String {
@@ -97,12 +104,17 @@ fn a(
     reason: &'static str,
     action: Action,
 ) -> Assessment {
-    Assessment { observed, condition, reason, detail: None, action }
+    Assessment { observed, condition, reason, detail: None, action, release: false }
 }
 
 impl Assessment {
     fn with(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    fn releasing(mut self) -> Self {
+        self.release = true;
         self
     }
 }
@@ -114,14 +126,16 @@ pub fn assess(input: &Inputs<'_>) -> Assessment {
     let record = input.record;
     let (incarnation, info, execution) = match input.placement {
         Placement::Unassigned => {
-            return if record.desired == DesiredState::Running {
+            return if record.desired == DesiredState::Running && record.is_blocked() {
+                a(ObservedState::Failed, C::Blocked, "terminal_failure", Action::None)
+            } else if record.desired == DesiredState::Running {
                 a(
-                    ObservedState::Stopped,
+                    ObservedState::Pending,
                     C::WaitingForAssignment,
-                    "waiting_for_assignment",
+                    "waiting_for_placement",
                     Action::None,
                 )
-                .with("not bound to a worker; nothing executes until it is assigned")
+                .with("queued for automatic placement; nothing executes until it is placed")
             } else {
                 a(ObservedState::Stopped, C::Converged, "stopped_unassigned", Action::None)
             };
@@ -166,7 +180,7 @@ fn stopped(
         // Without a dispatch to this incarnation no start can be in flight.
         let dispatched = record.dispatch.as_ref().is_some_and(|d| d.incarnation == incarnation);
         if execution.is_none() && !dispatched {
-            return a(observed, C::Converged, "stopped", Action::None);
+            return a(observed, C::Converged, "stopped", Action::None).releasing();
         }
         let reason = if state.is_active() { "stop_pending" } else { "stop_barrier_pending" };
         return a(observed, C::Pending, reason, Action::Dispatch(Intent::Stopped));
@@ -177,9 +191,12 @@ fn stopped(
             a(observed, C::Pending, "stop_pending", Action::Dispatch(Intent::Stopped))
         }
         L::Starting | L::Running | L::Stopping => a(observed, C::Pending, "stopping", Action::None),
+        L::Pending | L::Stopped if status.is_none_or(|s| s.cleanup == CleanupState::Confirmed) => {
+            a(observed, C::Converged, "stopped", Action::None).releasing()
+        }
         L::Pending | L::Stopped => a(observed, C::Converged, "stopped", Action::None),
         L::Failed if status.is_none_or(|s| s.cleanup == CleanupState::Confirmed) => {
-            a(observed, C::Converged, "stopped_after_failure", Action::None)
+            a(observed, C::Converged, "stopped_after_failure", Action::None).releasing()
         }
         L::Failed => a(observed, C::Blocked, "cleanup_unconfirmed", Action::None)
             .with("the last execution's cleanup was not confirmed; restart the worker process"),
@@ -236,6 +253,8 @@ fn running(
             );
             if !durable {
                 out.action = Action::RecordFailure(marker(status, generation, incarnation));
+            } else if status.cleanup == CleanupState::Confirmed {
+                out.release = true;
             }
             let message = status.last_error.as_ref().map_or_else(
                 || "execution failed".to_owned(),
@@ -245,14 +264,19 @@ fn running(
         }
         _ if record.is_blocked() => {
             let failure = record.failure.as_ref().expect("blocked has a failure");
-            a(observed, C::Blocked, "terminal_failure", Action::None)
-                .with(format!("{}: {}; retry required", failure.kind, failure.message))
+            let out = a(observed, C::Blocked, "terminal_failure", Action::None)
+                .with(format!("{}: {}; retry required", failure.kind, failure.message));
+            if failure.cleanup_confirmed && cleanup_confirmed { out.releasing() } else { out }
         }
         _ if !cleanup_confirmed => a(observed, C::Blocked, "cleanup_unconfirmed", Action::None)
             .with("the previous execution's cleanup was not confirmed; restart the worker process"),
         _ if input.definition_error.is_some() => {
             a(observed, C::Blocked, "definition_unavailable", Action::None)
                 .with(input.definition_error.unwrap_or_default())
+        }
+        _ if input.start_blocker.is_some() => {
+            let (reason, detail) = input.start_blocker.unwrap_or_default();
+            a(observed, scheduling_condition(reason), reason, Action::None).with(detail)
         }
         _ if info.draining => a(observed, C::Pending, "worker_draining", Action::None)
             .with("the worker is shutting down and refuses new starts"),
@@ -269,6 +293,10 @@ fn running(
         }
         _ => a(observed, C::Pending, "start_pending", Action::Dispatch(Intent::Running)),
     }
+}
+
+fn scheduling_condition(reason: &str) -> Condition {
+    crate::scheduling::condition_for(reason)
 }
 
 fn marker(status: &PipelineStatus, generation: u64, incarnation: &str) -> FailureMarker {
@@ -308,8 +336,14 @@ mod tests {
                 worker_id: "w".into(),
                 assignment_id: "as".into(),
                 assigned_at: Utc::now(),
+                origin: ro_store::AssignmentOrigin::Manual,
             }),
             dispatch: None,
+            resources: None,
+            source_reservation: None,
+            execution_reservation: None,
+            placement: None,
+            queue: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -351,6 +385,7 @@ mod tests {
             unconfirmed_tasks: 0,
             draining: false,
             started_at: SystemTime::now(),
+            profiles: Default::default(),
         }
     }
 
@@ -378,6 +413,7 @@ mod tests {
             record,
             placement: Placement::Observed { incarnation: "inc", info: &info, execution },
             definition_error: None,
+            start_blocker: None,
         })
     }
 
@@ -454,6 +490,7 @@ mod tests {
             record: &unassigned,
             placement: Placement::Unassigned,
             definition_error: None,
+            start_blocker: None,
         });
         assert_eq!((out.condition, out.action), (Condition::WaitingForAssignment, Action::None));
         for placement in [
@@ -465,6 +502,7 @@ mod tests {
                     record: &record(desired, 2),
                     placement,
                     definition_error: None,
+                    start_blocker: None,
                 });
                 assert_eq!(out.action, Action::None);
                 assert_eq!(out.observed, ObservedState::Unknown);
@@ -498,7 +536,82 @@ mod tests {
             record: &record(DesiredState::Running, 3),
             placement: Placement::Observed { incarnation: "inc", info: &info, execution: None },
             definition_error: Some("profile gone"),
+            start_blocker: None,
         });
         assert_eq!((out.reason, out.action), ("definition_unavailable", Action::None));
+    }
+
+    // C10 and the release half of the decision table.
+    #[test]
+    fn execution_units_are_released_only_on_ordered_evidence() {
+        use DesiredState::{Running as R, Stopped as S};
+        use Intent::{Running as IR, Stopped as IS};
+        use LifecycleState as L;
+        // Stopped, never dispatched to this incarnation: nothing can arrive.
+        assert!(run(&record(S, 4), None, 0).release);
+        // Stopped, but a start was dispatched: barrier first.
+        let mut sent = record(S, 4);
+        sent.dispatch = Some(Dispatch {
+            worker_id: "w".into(),
+            incarnation: "inc".into(),
+            generation: 3,
+            intent: DesiredState::Running,
+            command_id: "c".into(),
+            dispatched_at: Utc::now(),
+        });
+        assert!(!run(&sent, None, 0).release);
+        // Stop recognized at this generation and the run is gone.
+        let e = exec(4, IS, false, Some(status(L::Stopped, 3)));
+        assert!(run(&record(S, 4), Some(&e), 0).release);
+        let e = exec(4, IS, false, Some(status(L::Stopping, 3)));
+        assert!(!run(&record(S, 4), Some(&e), 1).release);
+        let mut dirty = status(L::Failed, 3);
+        dirty.cleanup = CleanupState::Unconfirmed;
+        let e = exec(4, IS, false, Some(dirty.clone()));
+        assert!(!run(&record(S, 4), Some(&e), 0).release, "uncertain cleanup keeps the unit");
+        // Running intent: never released while it may run.
+        let e = exec(3, IR, true, Some(status(L::Running, 3)));
+        assert!(!run(&record(R, 3), Some(&e), 1).release);
+        assert!(!run(&record(R, 3), None, 0).release);
+        // Terminal failure: only once durable and cleanly cleaned up.
+        let e = exec(3, IR, true, Some(status(L::Failed, 3)));
+        assert!(!run(&record(R, 3), Some(&e), 0).release, "marker not durable yet");
+        let mut blocked = record(R, 3);
+        blocked.failure = Some(FailureMarker {
+            generation: 3,
+            run: "inc-7".into(),
+            kind: "StartupFailed".into(),
+            message: "boom".into(),
+            cleanup_confirmed: true,
+            at: Utc::now(),
+        });
+        assert!(run(&blocked, Some(&e), 0).release);
+        dirty.run.as_mut().unwrap().generation = Some(3);
+        let e = exec(3, IR, true, Some(dirty));
+        assert!(!run(&blocked, Some(&e), 0).release, "uncertain cleanup keeps the unit");
+    }
+
+    #[test]
+    fn start_blockers_withhold_starts_but_not_stops() {
+        let info = info(0);
+        let blocked = |desired| {
+            assess(&Inputs {
+                record: &record(desired, 3),
+                placement: Placement::Observed { incarnation: "inc", info: &info, execution: None },
+                definition_error: None,
+                start_blocker: Some(("resources_undeclared", "declare it")),
+            })
+        };
+        let out = blocked(DesiredState::Running);
+        assert_eq!((out.reason, out.action), ("resources_undeclared", Action::None));
+        assert_eq!(out.condition, Condition::Blocked);
+        let e = exec(2, Intent::Running, true, Some(status(LifecycleState::Running, 2)));
+        let out = assess(&Inputs {
+            record: &record(DesiredState::Stopped, 3),
+            placement: Placement::Observed { incarnation: "inc", info: &info, execution: Some(&e) },
+            definition_error: None,
+            start_blocker: Some(("resources_undeclared", "declare it")),
+        });
+        assert_eq!(out.action, Action::Dispatch(Intent::Stopped));
     }
 }

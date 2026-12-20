@@ -35,6 +35,8 @@ fn var(name: &str, default: &str) -> String {
 pub struct Env {
     pub source_host: String,
     pub source_port: u16,
+    pub west_host: String,
+    pub west_port: u16,
     pub state_host: String,
     pub state_port: u16,
     pub orch_host: String,
@@ -50,6 +52,8 @@ pub fn env() -> Env {
     Env {
         source_host: var("RO_IT_SOURCE_HOST", "localhost"),
         source_port: var("RO_IT_SOURCE_PORT", "5440").parse().unwrap(),
+        west_host: var("RO_IT_WEST_HOST", "localhost"),
+        west_port: var("RO_IT_WEST_PORT", "5443").parse().unwrap(),
         state_host: var("RO_IT_STATE_HOST", "localhost"),
         state_port: var("RO_IT_STATE_PORT", "5441").parse().unwrap(),
         orch_host: var("RO_IT_ORCH_HOST", "localhost"),
@@ -214,9 +218,24 @@ impl OrchDb {
     }
 }
 
-fn profiles_toml() -> String {
+fn profiles_toml(west: bool) -> String {
     let e = env();
-    format!(
+    let west = if west {
+        format!(
+            r#"
+[profiles.source.source-west-it]
+host = "{}"
+port = {}
+database = "source_db"
+user = "replicator"
+password = {{ env = "RO_SOURCE_PASSWORD" }}
+"#,
+            e.west_host, e.west_port
+        )
+    } else {
+        String::new()
+    };
+    west + &format!(
         r#"
 [profiles.source.source-it]
 host = "{sh}"
@@ -254,12 +273,17 @@ password = {{ env = "RO_CLICKHOUSE_PASSWORD" }}
     )
 }
 
-/// Controller configuration with a roster of `(worker id, endpoint)`.
+/// A roster entry: id, endpoint and configured execution limit.
+pub type RosterSpec = (String, String, usize);
+
+/// Controller configuration with two source clusters: `pg-east` (source-it)
+/// and `pg-west` (source-west-it).
 pub fn config_toml(
     orch_db: &str,
     listen: SocketAddr,
     store_port: u16,
-    roster: &[(String, String)],
+    roster: &[RosterSpec],
+    budgets: (u32, u32),
 ) -> String {
     let e = env();
     let mut text = format!(
@@ -296,19 +320,27 @@ memory_backpressure = {{ enabled = false }}
 "#,
         oh = e.orch_host,
     );
-    for (id, endpoint) in roster {
-        text.push_str(&format!("\n[[workers]]\nid = \"{id}\"\nendpoint = \"{endpoint}\"\n"));
+    text.push_str(&format!(
+        "\n[scheduler]\ninterval_ms = 300\n\n[source_clusters.pg-east]\nmanaged_slot_budget = {}\n\
+         profiles = [\"source-it\"]\n\n[source_clusters.pg-west]\nmanaged_slot_budget = {}\n\
+         profiles = [\"source-west-it\"]\n",
+        budgets.0, budgets.1
+    ));
+    for (id, endpoint, limit) in roster {
+        text.push_str(&format!(
+            "\n[[workers]]\nid = \"{id}\"\nendpoint = \"{endpoint}\"\nmax_executions = {limit}\n"
+        ));
     }
-    text + &profiles_toml()
+    text + &profiles_toml(true)
 }
 
-pub fn config(orch_db: &str, store_port: u16, roster: &[(String, String)]) -> AppConfig {
+pub fn config(orch_db: &str, store_port: u16, roster: &[RosterSpec]) -> AppConfig {
     let listen = SocketAddr::from(([127, 0, 0, 1], 0));
-    AppConfig::from_toml_str(&config_toml(orch_db, listen, store_port, roster)).unwrap()
+    AppConfig::from_toml_str(&config_toml(orch_db, listen, store_port, roster, (100, 100))).unwrap()
 }
 
-/// Managed-mode worker configuration.
-pub fn worker_toml(id: &str, listen: SocketAddr, max_active: usize) -> String {
+/// Managed-mode worker configuration. `west`: whether it can reach pg-west.
+pub fn worker_toml(id: &str, listen: SocketAddr, max_active: usize, west: bool) -> String {
     format!(
         r#"
 [agent]
@@ -321,7 +353,7 @@ max_active_executions = {max_active}
 stop_grace_period_ms = 20000
 abort_timeout_ms = 5000
 "#
-    ) + &profiles_toml()
+    ) + &profiles_toml(west)
 }
 
 #[derive(Debug, Clone)]
@@ -331,6 +363,8 @@ pub struct Pipe {
     pub table: String,
     pub publication: String,
     pub ch_db: String,
+    /// On the pg-west source cluster.
+    pub west: bool,
 }
 
 impl Pipe {
@@ -338,11 +372,13 @@ impl Pipe {
         json!({
             "id": self.id,
             "etl_identity": self.etl_id,
-            "source_profile": "source-it",
+            "source_profile": if self.west { "source-west-it" } else { "source-it" },
             "publication": self.publication,
             "destination_profile": "clickhouse-it",
             "destination_namespace": self.ch_db,
             "state_profile": state_profile,
+            // One table: 1 apply + 1 table-sync slot unit.
+            "tables": 1,
         })
     }
 }
@@ -352,36 +388,56 @@ pub struct Fixture {
     pub suffix: String,
     pub pipes: Vec<Pipe>,
     pub orch: OrchDb,
+    /// Slot budgets of pg-east and pg-west, read by `Cluster::start`.
+    pub budgets: (u32, u32),
     source: PgPool,
+    west: Option<PgPool>,
     state: PgPool,
     ch: clickhouse::Client,
 }
 
+async fn prepare(host: String, port: u16) {
+    let e = env();
+    let admin = PostgresEndpoint {
+        host,
+        port,
+        database: "source_db".to_owned(),
+        user: "postgres".to_owned(),
+        password: None,
+    };
+    prepare_source(&admin, Some(&Secret::new(e.admin_password)), "replicator")
+        .await
+        .expect("prepare-source failed");
+}
+
 async fn prepare_once() {
     static PREPARED: OnceCell<()> = OnceCell::const_new();
-    PREPARED
-        .get_or_init(|| async {
-            let e = env();
-            let admin = PostgresEndpoint {
-                host: e.source_host,
-                port: e.source_port,
-                database: "source_db".to_owned(),
-                user: "postgres".to_owned(),
-                password: None,
-            };
-            prepare_source(&admin, Some(&Secret::new(e.admin_password)), "replicator")
-                .await
-                .expect("prepare-source failed");
-        })
-        .await;
+    PREPARED.get_or_init(|| async { prepare(env().source_host, env().source_port).await }).await;
+}
+
+async fn prepare_west_once() {
+    static PREPARED: OnceCell<()> = OnceCell::const_new();
+    PREPARED.get_or_init(|| async { prepare(env().west_host, env().west_port).await }).await;
 }
 
 impl Fixture {
     pub async fn new(count: usize, seed_rows: i64) -> Self {
+        Self::split(count, 0, seed_rows).await
+    }
+
+    /// `east` pipelines on pg-east, then `west` on pg-west.
+    pub async fn split(east: usize, west: usize, seed_rows: i64) -> Self {
+        let count = east + west;
         prepare_once().await;
         let e = env();
         let suffix = unique_suffix();
         let source = admin_pool(&e.source_host, e.source_port, "source_db").await;
+        let west_pool = if west > 0 {
+            prepare_west_once().await;
+            Some(admin_pool(&e.west_host, e.west_port, "source_db").await)
+        } else {
+            None
+        };
         let state = admin_pool(&e.state_host, e.state_port, "etl_state").await;
         let ch = clickhouse::Client::default()
             .with_url(&e.clickhouse_url)
@@ -395,6 +451,7 @@ impl Fixture {
                 table: format!("cp{suffix}t{i}"),
                 publication: format!("cp{suffix}pub{i}"),
                 ch_db: format!("cp{suffix}d{i}"),
+                west: i >= east,
             };
             let t = &pipe.table;
             let sql = format!(
@@ -405,15 +462,21 @@ impl Fixture {
                  CREATE PUBLICATION {} FOR TABLE {t};",
                 pipe.publication
             );
-            sqlx::raw_sql(AssertSqlSafe(sql)).execute(&source).await.unwrap();
+            let pool = if pipe.west { west_pool.as_ref().unwrap() } else { &source };
+            sqlx::raw_sql(AssertSqlSafe(sql)).execute(pool).await.unwrap();
             ch.query(&format!("CREATE DATABASE {}", pipe.ch_db)).execute().await.unwrap();
             pipes.push(pipe);
         }
         let orch = OrchDb::new(&suffix).await;
-        Self { suffix, pipes, orch, source, state, ch }
+        Self { suffix, pipes, orch, budgets: (100, 100), source, west: west_pool, state, ch }
     }
 
-    pub fn config(&self, store_port: u16, roster: &[(String, String)]) -> AppConfig {
+    /// The source database of pipeline `i`.
+    fn pool(&self, i: usize) -> &PgPool {
+        if self.pipes[i].west { self.west.as_ref().unwrap() } else { &self.source }
+    }
+
+    pub fn config(&self, store_port: u16, roster: &[RosterSpec]) -> AppConfig {
         config(&self.orch.name, store_port, roster)
     }
 
@@ -430,7 +493,7 @@ impl Fixture {
             "SELECT id::text || E'\\t' || val || E'\\t' || n::text FROM {} ORDER BY id",
             self.pipes[i].table
         );
-        sqlx::query_scalar::<_, String>(AssertSqlSafe(sql)).fetch_all(&self.source).await.unwrap()
+        sqlx::query_scalar::<_, String>(AssertSqlSafe(sql)).fetch_all(self.pool(i)).await.unwrap()
     }
 
     pub async fn dest_rows(&self, i: usize) -> Result<Vec<String>, clickhouse::error::Error> {
@@ -460,11 +523,11 @@ impl Fixture {
     }
 
     pub async fn insert(&self, i: usize, from: i64, to: i64, tag: &str) {
-        self.exec(&format!(
+        let sql = format!(
             "INSERT INTO {} SELECT g, '{tag}-' || g, g FROM generate_series({from}, {to}) g",
             self.pipes[i].table
-        ))
-        .await;
+        );
+        sqlx::raw_sql(AssertSqlSafe(sql)).execute(self.pool(i)).await.unwrap();
     }
 
     pub async fn copy_history(&self, i: usize) -> i64 {
@@ -511,15 +574,15 @@ impl Fixture {
             "SELECT slot_name::text FROM pg_replication_slots WHERE slot_name LIKE $1 ORDER BY 1",
         )
         .bind(pattern)
-        .fetch_all(&self.source)
+        .fetch_all(self.pool(i))
         .await
         .unwrap()
     }
 
     pub async fn cleanup(self) {
-        for pipe in &self.pipes {
+        for (i, pipe) in self.pipes.iter().enumerate() {
             let pattern = format!("supabase_etl_%{}%", pipe.etl_id);
-            let source = &self.source;
+            let source = self.pool(i);
             wait_until(Duration::from_secs(30), || async {
                 let active: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE $1 AND active",
@@ -536,13 +599,13 @@ impl Fixture {
                  WHERE slot_name LIKE $1 AND NOT active",
             )
             .bind(&pattern)
-            .execute(&self.source)
+            .execute(source)
             .await;
             let sql = format!(
                 "DROP PUBLICATION IF EXISTS {}; DROP TABLE IF EXISTS {};",
                 pipe.publication, pipe.table
             );
-            let _ = sqlx::raw_sql(AssertSqlSafe(sql)).execute(&self.source).await;
+            let _ = sqlx::raw_sql(AssertSqlSafe(sql)).execute(source).await;
             let _ =
                 self.ch.query(&format!("DROP DATABASE IF EXISTS {}", pipe.ch_db)).execute().await;
             for table in [
@@ -948,6 +1011,18 @@ pub struct Cluster {
     controller_config: PathBuf,
     listen: SocketAddr,
     worker_configs: BTreeMap<String, (PathBuf, SocketAddr)>,
+    orch_db: String,
+    roster: Vec<RosterSpec>,
+}
+
+/// One worker process of a cluster.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerSpec<'a> {
+    pub id: &'a str,
+    pub max_active: usize,
+    pub proxied: bool,
+    /// Whether it has the pg-west source profile.
+    pub west: bool,
 }
 
 impl Cluster {
@@ -958,14 +1033,28 @@ impl Cluster {
 
     /// `flaky_ok = false` gives workers a wrong password for `etl-state-flaky`.
     pub async fn start_with(fx: &Fixture, workers: &[(&str, usize, bool)], flaky_ok: bool) -> Self {
+        let specs: Vec<WorkerSpec<'_>> = workers
+            .iter()
+            .map(|(id, max_active, proxied)| WorkerSpec {
+                id,
+                max_active: *max_active,
+                proxied: *proxied,
+                west: true,
+            })
+            .collect();
+        Self::start_spec(fx, &specs, flaky_ok).await
+    }
+
+    pub async fn start_spec(fx: &Fixture, workers: &[WorkerSpec<'_>], flaky_ok: bool) -> Self {
         let mut roster = Vec::new();
         let mut proxies = BTreeMap::new();
         let mut worker_configs = BTreeMap::new();
         let mut processes = BTreeMap::new();
-        for (id, max_active, proxied) in workers {
+        for spec in workers {
+            let (id, max_active, proxied) = (&spec.id, &spec.max_active, &spec.proxied);
             let listen = free_port();
             let path = fx.path(id);
-            std::fs::write(&path, worker_toml(id, listen, *max_active)).unwrap();
+            std::fs::write(&path, worker_toml(id, listen, *max_active, spec.west)).unwrap();
             processes
                 .insert((*id).to_owned(), WorkerProcess::spawn(&path, id, listen, flaky_ok).await);
             worker_configs.insert((*id).to_owned(), (path, listen));
@@ -977,7 +1066,7 @@ impl Cluster {
             } else {
                 listen.port()
             };
-            roster.push(((*id).to_owned(), format!("http://127.0.0.1:{port}")));
+            roster.push(((*id).to_owned(), format!("http://127.0.0.1:{port}"), *max_active));
         }
         let listen = free_port();
         let store_proxy =
@@ -985,7 +1074,7 @@ impl Cluster {
         let controller_config = fx.path("controller");
         std::fs::write(
             &controller_config,
-            config_toml(&fx.orch.name, listen, store_proxy.port, &roster),
+            config_toml(&fx.orch.name, listen, store_proxy.port, &roster, fx.budgets),
         )
         .unwrap();
         let controller = ControllerProcess::spawn(&controller_config, listen, true).await;
@@ -998,7 +1087,16 @@ impl Cluster {
             controller_config,
             listen,
             worker_configs,
+            orch_db: fx.orch.name.clone(),
+            roster,
         }
+    }
+
+    /// Rewrites the controller configuration; applied at its next start.
+    pub fn set_budgets(&self, budgets: (u32, u32)) {
+        let text =
+            config_toml(&self.orch_db, self.listen, self.store_proxy.port, &self.roster, budgets);
+        std::fs::write(&self.controller_config, text).unwrap();
     }
 
     pub fn client(&self) -> Client {

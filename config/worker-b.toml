@@ -20,6 +20,14 @@ database = "source_db"
 user = "replicator"
 password = { env = "RO_SOURCE_PASSWORD" }
 
+# Second source cluster (docker compose service `source-west`).
+[profiles.source.source-west]
+host = "localhost"
+port = 5443
+database = "source_db"
+user = "replicator"
+password = { env = "RO_SOURCE_PASSWORD" }
+
 [profiles.state.etl-state-local]
 host = "localhost"
 port = 5441
