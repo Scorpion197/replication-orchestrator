@@ -5,7 +5,7 @@ use ro_store::Catalog;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{info, warn};
 
-use crate::{api, fleet, reconciler, scheduling, service::Controller};
+use crate::{api, fleet, handover, reconciler, scheduling, service::Controller};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PlaneOptions {
@@ -66,6 +66,7 @@ impl<S: Catalog, W: WorkerApi> ControlPlane<S, W> {
                 ));
             }
             tasks.spawn(scheduling::run(Arc::clone(&controller), cancel.clone()));
+            tasks.spawn(handover::run(Arc::clone(&controller), cancel.clone()));
             controller.health.reconciler_running.store(true, Ordering::SeqCst);
             controller.health.scheduler_running.store(true, Ordering::SeqCst);
         }

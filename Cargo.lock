@@ -2305,6 +2305,7 @@ dependencies = [
 name = "ro-replication"
 version = "0.1.0"
 dependencies = [
+ "clickhouse",
  "etl",
  "etl-config",
  "etl-destinations",

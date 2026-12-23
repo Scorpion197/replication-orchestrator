@@ -14,7 +14,7 @@ use ro_common::{
     CleanupState, Config, ConfigError, ErrorReport, FailureKind, LifecycleState, PipelineId,
     PipelineSpec, PipelineStatus, RunId, RunInfo, WorkerSettings,
 };
-use ro_replication::{Phase, ReplicationRuntime};
+use ro_replication::{EffectsReport, Phase, ReplicationRuntime};
 use supervisor::Termination;
 use tokio::sync::watch;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -69,6 +69,7 @@ struct Entry {
     token: Option<CancellationToken>,
     last_error: Option<ErrorReport>,
     cleanup: CleanupState,
+    effects: EffectsReport,
     version: u64,
 }
 
@@ -81,6 +82,7 @@ impl Entry {
             run: self.run.clone(),
             last_error: self.last_error.clone(),
             cleanup: self.cleanup,
+            unresolved_effects: if self.state.is_active() { None } else { self.effects.get() },
             version: self.version,
         }
     }
@@ -124,6 +126,7 @@ fn new_entry(spec: PipelineSpec) -> Entry {
         token: None,
         last_error: None,
         cleanup: CleanupState::Confirmed,
+        effects: EffectsReport::default(),
         version: 0,
     }
 }
@@ -249,6 +252,8 @@ impl<R: ReplicationRuntime> PipelineManager<R> {
         let attempt = entry.attempts;
         let token = CancellationToken::new();
         entry.token = Some(token.clone());
+        let effects = EffectsReport::default();
+        entry.effects = effects.clone();
         entry.run = Some(RunInfo {
             run_id,
             attempt,
@@ -278,7 +283,7 @@ impl<R: ReplicationRuntime> PipelineManager<R> {
         });
         // Spawned under the lock so a concurrent shutdown cannot miss it.
         inner.supervisors.spawn(
-            supervisor::supervise(Arc::clone(inner), id.clone(), run_id, spec, token)
+            supervisor::supervise(Arc::clone(inner), id.clone(), run_id, spec, token, effects)
                 .instrument(span),
         );
         drop(st);
@@ -313,6 +318,18 @@ impl<R: ReplicationRuntime> PipelineManager<R> {
             inner.changes.send_replace(version);
         }
         Ok(outcome)
+    }
+
+    /// Runs the runtime's read-only quiescence probe for this pipeline.
+    pub async fn verify_quiescence(&self, id: &PipelineId) -> Result<String, String> {
+        let spec = {
+            let st = self.inner.lock();
+            match st.pipelines.get(id) {
+                Some(entry) => Arc::clone(&entry.spec),
+                None => return Err(format!("pipeline {id} is not registered")),
+            }
+        };
+        self.inner.runtime.verify_quiescence(spec).await
     }
 
     pub fn status(&self, id: &PipelineId) -> Result<PipelineStatus, ManagerError> {

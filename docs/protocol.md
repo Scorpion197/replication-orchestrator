@@ -9,7 +9,8 @@ The workers serve it with Tonic.
 | --- | --- |
 | `DescribeWorker` | Returns the worker id, incarnation, protocol version, capacity, draining flag and, since M4, the names of the source, destination and state profiles it can resolve (names only, no endpoints or secrets). |
 | `ListExecutions` | Returns the complete inventory: one entry per tracked pipeline (watermark, status, last error, cleanup state), plus a sequence number. |
-| `ApplyIntent` | Applies one idempotent command: pipeline, assignment id, worker id, incarnation, generation, intent (running or stopped), command id and definition. |
+| `ApplyIntent` | Applies one idempotent command: pipeline, assignment id, assignment generation (M5), worker id, incarnation, generation, intent (running or stopped), command id and definition. |
+| `RetireAssignment` | (M5, feature `retirement/v1`) Installs a permanent tombstone for one assignment and stops its run: pipeline, assignment id and generation, worker id, incarnation, handover id, command id and definition. |
 
 ## Rules
 
@@ -32,6 +33,23 @@ The workers serve it with Tonic.
 | `CLEANUP_UNCONFIRMED` | The last run's cleanup is not confirmed; restart the worker. |
 | `DRAINING` | The worker is shutting down; it refuses starts. |
 | `INVALID` | The definition does not match this worker's profiles. |
+| `ASSIGNMENT_RETIRED` | (M5) The assignment is retired on this incarnation; nothing runs. |
+
+- **Retirement results** are `RetireOutcome` values:
+
+| Outcome | Meaning |
+| --- | --- |
+| `RECOGNIZED` | The tombstone exists (new or replayed). Its state is in `retirement`. |
+| `WRONG_TARGET` | Wrong worker id or incarnation. |
+| `CONFLICT` | Same assignment with another handover, pipeline or definition. |
+| `HISTORY_FULL` | `max_retired_assignments` reached. Restart the worker. |
+
+- **Retirement states**, also listed in `ListExecutions.retirements`:
+  - `RETIRING`: barrier installed, the run is stopping or being checked.
+  - `RETIRED`: cleanup confirmed, no unresolved effect, quiescence probe passed.
+  - `BLOCKED`: cleanup unconfirmed, an effect unresolved, or the probe failed. The barrier stays. A replay re-runs the probe.
+- **Features.** `DescribeWorker` lists `features` (`retirement/v1`) and
+  `max_retired_assignments`. The protocol version stays 1.
 
 - **Deadlines.** The client sets one on every call (`rpc_timeout_ms`). A timeout means "outcome unknown": the controller re-reads the inventory before it replays anything.
 - **Run ids.** They are per-incarnation counters, shown as `<incarnation>-<n>`.

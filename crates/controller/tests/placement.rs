@@ -144,10 +144,11 @@ async fn m4_c08_stale_release_cannot_remove_a_newer_admission() {
     h.converge(&id, |v| v.condition == Condition::Converged).await;
     h.step().await;
     assert!(record(&h, &id).await.execution_reservation.is_none());
-    assert!(!h.store.release_execution(&id, stopped).await.unwrap(), "already released");
+    let aid = record(&h, &id).await.assignment.unwrap().assignment_id;
+    assert!(!h.store.release_execution(&id, &aid, stopped).await.unwrap(), "already released");
     h.desire(&id, DesiredState::Running).await;
     h.converge(&id, |v| v.observed_state == ObservedState::Running).await;
-    assert!(!h.store.release_execution(&id, stopped).await.unwrap());
+    assert!(!h.store.release_execution(&id, &aid, stopped).await.unwrap());
     assert!(record(&h, &id).await.execution_reservation.is_some());
     assert_eq!(h.started("worker-a"), 2);
 }
@@ -500,7 +501,8 @@ async fn m4_untracked_execution_blocks_new_admissions_on_that_worker() {
     h.next_run("worker-a").await.set_on_shutdown(OnShutdown::Ignore);
     tokio::time::sleep(std::time::Duration::from_millis(20)).await; // let the run see it
     let generation = h.desire(&id, DesiredState::Stopped).await;
-    assert!(h.store.release_execution(&id, generation).await.unwrap());
+    let aid = record(&h, &id).await.assignment.unwrap().assignment_id;
+    assert!(h.store.release_execution(&id, &aid, generation).await.unwrap());
     h.poll("worker-a").await;
     let worker = h.ctl.worker("worker-a").await.unwrap();
     assert!(worker.budget.inconsistent.as_deref().is_some_and(|m| m.contains("orders")));

@@ -7,7 +7,8 @@ use ro_common::{
 
 use crate::{
     ApplyOutcome, ApplyResult, Execution, Intent, IntentCommand, Inventory, PROTOCOL_VERSION,
-    Watermark, WorkerInfo, WorkerProfiles, pb,
+    RetireCommand, RetireOutcome, RetireResult, Retirement, RetirementState, Watermark, WorkerInfo,
+    WorkerProfiles, pb,
 };
 
 /// Why a message could not be decoded.
@@ -75,6 +76,7 @@ fn outcome_to_pb(outcome: ApplyOutcome) -> pb::ApplyOutcome {
         ApplyOutcome::CleanupUnconfirmed => pb::ApplyOutcome::CleanupUnconfirmed,
         ApplyOutcome::Draining => pb::ApplyOutcome::Draining,
         ApplyOutcome::Invalid => pb::ApplyOutcome::Invalid,
+        ApplyOutcome::AssignmentRetired => pb::ApplyOutcome::AssignmentRetired,
     }
 }
 
@@ -90,6 +92,7 @@ fn outcome_from_pb(value: i32) -> Result<ApplyOutcome, Malformed> {
         Ok(pb::ApplyOutcome::CleanupUnconfirmed) => ApplyOutcome::CleanupUnconfirmed,
         Ok(pb::ApplyOutcome::Draining) => ApplyOutcome::Draining,
         Ok(pb::ApplyOutcome::Invalid) => ApplyOutcome::Invalid,
+        Ok(pb::ApplyOutcome::AssignmentRetired) => ApplyOutcome::AssignmentRetired,
         _ => return Err(format!("invalid apply outcome {value}")),
     })
 }
@@ -107,6 +110,8 @@ pub(crate) fn info_to_pb(info: &WorkerInfo) -> pb::DescribeWorkerResponse {
         source_profiles: info.profiles.source.iter().cloned().collect(),
         destination_profiles: info.profiles.destination.iter().cloned().collect(),
         state_profiles: info.profiles.state.iter().cloned().collect(),
+        features: info.features.iter().cloned().collect(),
+        max_retired_assignments: count(info.max_retired_assignments),
     }
 }
 
@@ -128,6 +133,8 @@ pub(crate) fn info_from_pb(m: pb::DescribeWorkerResponse) -> Result<WorkerInfo, 
             destination: m.destination_profiles.into_iter().collect(),
             state: m.state_profiles.into_iter().collect(),
         },
+        features: m.features.into_iter().collect(),
+        max_retired_assignments: m.max_retired_assignments as usize,
     })
 }
 
@@ -169,6 +176,7 @@ fn status_to_pb(s: &PipelineStatus) -> pb::PipelineStatus {
         }),
         cleanup_confirmed: s.cleanup == CleanupState::Confirmed,
         version: s.version,
+        unresolved_effects: s.unresolved_effects.clone(),
     }
 }
 
@@ -202,6 +210,7 @@ fn status_from_pb(id: &PipelineId, s: pb::PipelineStatus) -> Result<PipelineStat
         } else {
             CleanupState::Unconfirmed
         },
+        unresolved_effects: s.unresolved_effects,
         version: s.version,
     })
 }
@@ -233,6 +242,7 @@ pub(crate) fn inventory_to_pb(i: &Inventory) -> pb::ListExecutionsResponse {
         sequence: i.sequence,
         complete: true,
         executions: i.executions.iter().map(execution_to_pb).collect(),
+        retirements: i.retirements.iter().map(retirement_to_pb).collect(),
     }
 }
 
@@ -245,6 +255,7 @@ pub(crate) fn inventory_from_pb(m: pb::ListExecutionsResponse) -> Result<Invento
         incarnation: m.incarnation,
         sequence: m.sequence,
         executions: m.executions.into_iter().map(execution_from_pb).collect::<Result<_, _>>()?,
+        retirements: m.retirements.into_iter().map(retirement_from_pb).collect::<Result<_, _>>()?,
     })
 }
 
@@ -292,6 +303,7 @@ pub(crate) fn command_to_pb(c: &IntentCommand) -> pb::ApplyIntentRequest {
         intent: intent_to_pb(c.intent).into(),
         command_id: c.command_id.clone(),
         definition: Some(definition_to_pb(&c.definition)),
+        assignment_generation: c.assignment_generation,
     }
 }
 
@@ -321,6 +333,7 @@ pub(crate) fn command_from_pb(m: pb::ApplyIntentRequest) -> Result<IntentCommand
         intent: intent_from_pb(m.intent)?,
         command_id: m.command_id,
         definition,
+        assignment_generation: m.assignment_generation,
     })
 }
 
@@ -343,5 +356,141 @@ pub(crate) fn result_from_pb(m: pb::ApplyIntentResponse) -> Result<ApplyResult, 
         incarnation: m.incarnation,
         command_id: m.command_id,
         execution: m.execution.map(execution_from_pb).transpose()?,
+    })
+}
+
+fn retirement_state_to_pb(state: RetirementState) -> pb::RetirementState {
+    match state {
+        RetirementState::Retiring => pb::RetirementState::Retiring,
+        RetirementState::Retired => pb::RetirementState::Retired,
+        RetirementState::Blocked => pb::RetirementState::Blocked,
+    }
+}
+
+fn retirement_state_from_pb(value: i32) -> Result<RetirementState, Malformed> {
+    Ok(match pb::RetirementState::try_from(value) {
+        Ok(pb::RetirementState::Retiring) => RetirementState::Retiring,
+        Ok(pb::RetirementState::Retired) => RetirementState::Retired,
+        Ok(pb::RetirementState::Blocked) => RetirementState::Blocked,
+        _ => return Err(format!("invalid retirement state {value}")),
+    })
+}
+
+pub(crate) fn retirement_to_pb(r: &Retirement) -> pb::Retirement {
+    pb::Retirement {
+        pipeline_id: r.pipeline_id.to_string(),
+        assignment_id: r.assignment_id.clone(),
+        assignment_generation: r.assignment_generation,
+        handover_id: r.handover_id.clone(),
+        command_id: r.command_id.clone(),
+        state: retirement_state_to_pb(r.state).into(),
+        last_run: r.last_run.map(|run| run.0),
+        cleanup_confirmed: r.cleanup_confirmed,
+        unresolved_effects: r.unresolved_effects.clone(),
+        detail: r.detail.clone(),
+        recognized_at_ms: ms(r.recognized_at),
+        completed_at_ms: r.completed_at.map(ms),
+    }
+}
+
+pub(crate) fn retirement_from_pb(r: pb::Retirement) -> Result<Retirement, Malformed> {
+    Ok(Retirement {
+        pipeline_id: PipelineId::new(r.pipeline_id).map_err(|e| e.to_string())?,
+        assignment_id: r.assignment_id,
+        assignment_generation: r.assignment_generation,
+        handover_id: r.handover_id,
+        command_id: r.command_id,
+        state: retirement_state_from_pb(r.state)?,
+        last_run: r.last_run.map(RunId),
+        cleanup_confirmed: r.cleanup_confirmed,
+        unresolved_effects: r.unresolved_effects,
+        detail: r.detail,
+        recognized_at: time(r.recognized_at_ms),
+        completed_at: r.completed_at_ms.map(time),
+    })
+}
+
+pub(crate) fn retire_to_pb(c: &RetireCommand) -> pb::RetireAssignmentRequest {
+    pb::RetireAssignmentRequest {
+        protocol_version: PROTOCOL_VERSION,
+        pipeline_id: c.pipeline_id.to_string(),
+        assignment_id: c.assignment_id.clone(),
+        assignment_generation: c.assignment_generation,
+        worker_id: c.worker_id.clone(),
+        incarnation: c.incarnation.clone(),
+        handover_id: c.handover_id.clone(),
+        command_id: c.command_id.clone(),
+        definition: Some(definition_to_pb(&c.definition)),
+    }
+}
+
+pub(crate) fn retire_from_pb(m: pb::RetireAssignmentRequest) -> Result<RetireCommand, Malformed> {
+    let pipeline_id = PipelineId::new(m.pipeline_id).map_err(|e| e.to_string())?;
+    for (field, value) in [
+        ("assignment_id", &m.assignment_id),
+        ("worker_id", &m.worker_id),
+        ("incarnation", &m.incarnation),
+        ("handover_id", &m.handover_id),
+        ("command_id", &m.command_id),
+    ] {
+        if value.is_empty() {
+            return Err(format!("{field} is required"));
+        }
+    }
+    if m.assignment_generation == 0 {
+        return Err("assignment_generation must be at least 1".into());
+    }
+    let definition =
+        definition_from_pb(&pipeline_id, m.definition.ok_or("definition is required")?)?;
+    Ok(RetireCommand {
+        pipeline_id,
+        assignment_id: m.assignment_id,
+        assignment_generation: m.assignment_generation,
+        worker_id: m.worker_id,
+        incarnation: m.incarnation,
+        handover_id: m.handover_id,
+        command_id: m.command_id,
+        definition,
+    })
+}
+
+fn retire_outcome_to_pb(o: RetireOutcome) -> pb::RetireOutcome {
+    match o {
+        RetireOutcome::Recognized => pb::RetireOutcome::Recognized,
+        RetireOutcome::WrongTarget => pb::RetireOutcome::WrongTarget,
+        RetireOutcome::Conflict => pb::RetireOutcome::Conflict,
+        RetireOutcome::HistoryFull => pb::RetireOutcome::HistoryFull,
+    }
+}
+
+fn retire_outcome_from_pb(value: i32) -> Result<RetireOutcome, Malformed> {
+    Ok(match pb::RetireOutcome::try_from(value) {
+        Ok(pb::RetireOutcome::Recognized) => RetireOutcome::Recognized,
+        Ok(pb::RetireOutcome::WrongTarget) => RetireOutcome::WrongTarget,
+        Ok(pb::RetireOutcome::Conflict) => RetireOutcome::Conflict,
+        Ok(pb::RetireOutcome::HistoryFull) => RetireOutcome::HistoryFull,
+        _ => return Err(format!("invalid retire outcome {value}")),
+    })
+}
+
+pub(crate) fn retire_result_to_pb(r: &RetireResult) -> pb::RetireAssignmentResponse {
+    pb::RetireAssignmentResponse {
+        outcome: retire_outcome_to_pb(r.outcome).into(),
+        message: r.message.clone(),
+        worker_id: r.worker_id.clone(),
+        incarnation: r.incarnation.clone(),
+        retirement: r.retirement.as_ref().map(retirement_to_pb),
+    }
+}
+
+pub(crate) fn retire_result_from_pb(
+    m: pb::RetireAssignmentResponse,
+) -> Result<RetireResult, Malformed> {
+    Ok(RetireResult {
+        outcome: retire_outcome_from_pb(m.outcome)?,
+        message: m.message,
+        worker_id: m.worker_id,
+        incarnation: m.incarnation,
+        retirement: m.retirement.map(retirement_from_pb).transpose()?,
     })
 }

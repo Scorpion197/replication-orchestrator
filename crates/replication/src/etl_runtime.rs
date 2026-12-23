@@ -1,4 +1,8 @@
-use std::{num::NonZeroU16, sync::Arc};
+use std::{
+    num::NonZeroU16,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use etl::{
     config::{
@@ -21,7 +25,13 @@ use ro_common::{
 use sqlx::{Connection, postgres::PgConnectOptions};
 use tracing::{info, warn};
 
-use crate::{ErrorKind, Phase, Redactor, ReplicationError, ReplicationRuntime, RunContext};
+use crate::{
+    EffectsReport, ErrorKind, Phase, Redactor, ReplicationError, ReplicationRuntime, RunContext,
+};
+
+/// A drain this close to ETL's deadline may have been forced; ETL reports
+/// forced and clean drains alike as `Ok`.
+const FORCED_DRAIN_MARGIN: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct EtlRuntime {
@@ -43,6 +53,14 @@ impl ReplicationRuntime for EtlRuntime {
     ) -> impl Future<Output = Result<(), ReplicationError>> + Send + 'static {
         let secrets = Arc::clone(&self.secrets);
         async move { execute(&spec, ctx, secrets.as_ref()).await }
+    }
+
+    fn verify_quiescence(
+        &self,
+        spec: Arc<PipelineSpec>,
+    ) -> impl Future<Output = Result<String, String>> + Send + 'static {
+        let secrets = Arc::clone(&self.secrets);
+        async move { quiescence(&spec, secrets.as_ref()).await }
     }
 }
 
@@ -169,7 +187,7 @@ async fn execute(
     ctx: RunContext,
     resolver: &dyn SecretResolver,
 ) -> Result<(), ReplicationError> {
-    let RunContext { shutdown, ready, .. } = ctx;
+    let RunContext { shutdown, ready, effects, .. } = ctx;
     let DestinationConfig::Clickhouse(ch) = &spec.destination;
 
     let mut redactor = Redactor::new();
@@ -197,6 +215,7 @@ async fn execute(
         ..ClickHouseInserterConfig::default()
     };
 
+    let state_config = store_config.clone();
     let init = async {
         let store = PostgresStore::new(spec.etl_pipeline_id.as_str(), store_config).await?;
         let destination = ClickHouseDestination::new(
@@ -220,6 +239,16 @@ async fn execute(
         result = init => result.map_err(|err| etl_error(&redactor, Phase::Startup, &err))?,
     };
 
+    // ETL only warns when the apply slot of a pipeline with synchronized
+    // tables is gone, then creates a fresh slot and skips the WAL between.
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return Ok(()),
+        result = check_resumable(spec, &secrets, &state_config) => result.map_err(|m| {
+            ReplicationError::new(Phase::Startup, ErrorKind::Config, redactor.redact(&m))
+        })?,
+    }
+
     let mut pipeline = Pipeline::new(config, store, destination);
     let started = {
         let start = pipeline.start();
@@ -233,12 +262,13 @@ async fn execute(
     match started {
         None => {
             info!("stop requested during ETL start; running ETL teardown");
-            return pipeline
-                .shutdown_and_wait()
+            return drain(&effects, spec, pipeline.shutdown_and_wait())
                 .await
                 .map_err(|err| etl_error(&redactor, Phase::Shutdown, &err));
         }
         Some(Err(err)) => {
+            effects
+                .unresolved("ETL start failed after it began; destination teardown not confirmed");
             let error = etl_error(&redactor, Phase::Startup, &err);
             if let Err(cleanup) = pipeline.shutdown_and_wait().await {
                 warn!(
@@ -269,7 +299,12 @@ async fn execute(
                     warn!("ETL pipeline completed without a stop request");
                     Ok(())
                 }
-                Err(err) => Err(etl_error(&redactor, Phase::Execution, &err)),
+                Err(err) => {
+                    effects.unresolved(
+                        "ETL exited with an error; its workers were aborted without a join",
+                    );
+                    Err(etl_error(&redactor, Phase::Execution, &err))
+                }
             };
         }
         () = shutdown.cancelled() => {}
@@ -277,9 +312,149 @@ async fn execute(
 
     info!("stop requested; draining ETL pipeline");
     pipeline.shutdown();
-    wait.await.map_err(|err| etl_error(&redactor, Phase::Shutdown, &err))?;
+    drain(&effects, spec, wait).await.map_err(|err| etl_error(&redactor, Phase::Shutdown, &err))?;
     info!("ETL pipeline drained and torn down");
     Ok(())
+}
+
+/// Awaits an ETL drain and marks the run's effects unresolved if it failed
+/// or may have hit ETL's drain deadline (workers aborted mid-write).
+async fn drain(
+    effects: &EffectsReport,
+    spec: &PipelineSpec,
+    wait: impl Future<Output = Result<(), EtlError>>,
+) -> Result<(), EtlError> {
+    let started = Instant::now();
+    let result = wait.await;
+    let deadline = Duration::from_millis(spec.options.effective_shutdown_drain_timeout_ms());
+    if result.is_err() {
+        effects.unresolved("ETL shutdown failed; destination teardown not confirmed");
+    } else if started.elapsed() + FORCED_DRAIN_MARGIN >= deadline {
+        warn!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "ETL drain reached its deadline; in-flight writes may have been aborted"
+        );
+        effects.unresolved(format!(
+            "ETL drain took {} ms of its {} ms deadline; workers may have been aborted mid-write",
+            started.elapsed().as_millis(),
+            deadline.as_millis()
+        ));
+    }
+    result
+}
+
+async fn pg_connect(
+    endpoint: &PostgresEndpoint,
+    password: Option<&Secret>,
+) -> Result<sqlx::PgConnection, String> {
+    let config = pg_connection_config(endpoint, password);
+    let options: PgConnectOptions = config.with_db(None);
+    sqlx::PgConnection::connect_with(&options).await.map_err(|e| e.to_string())
+}
+
+fn slot_patterns(spec: &PipelineSpec) -> (String, String) {
+    let id = spec.etl_pipeline_id.as_str();
+    (spec.etl_pipeline_id.apply_slot_name(), format!("supabase_etl_table_sync_{id}_%"))
+}
+
+/// Refuses to start a pipeline whose synchronized tables would resume
+/// without their apply slot.
+async fn check_resumable(
+    spec: &PipelineSpec,
+    secrets: &ResolvedSecrets,
+    store: &PgConnectionConfig,
+) -> Result<(), String> {
+    let mut state = sqlx::PgConnection::connect_with(&store.with_db(None))
+        .await
+        .map_err(|e| format!("ETL state store: {e}"))?;
+    let synced: Result<i64, sqlx::Error> = sqlx::query_scalar(
+        "SELECT count(*) FROM etl.replication_state WHERE pipeline_id_v2 = $1          AND is_current AND state IN ('sync_done', 'ready')",
+    )
+    .bind(spec.etl_pipeline_id.as_str())
+    .fetch_one(&mut state)
+    .await;
+    let _ = state.close().await;
+    let synced = match synced {
+        Ok(n) => n,
+        // No ETL schema yet: a pipeline that never ran.
+        Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("42P01") => 0,
+        Err(e) => return Err(format!("ETL state store: {e}")),
+    };
+    if synced == 0 {
+        return Ok(());
+    }
+    let mut source = pg_connect(&spec.source, secrets.source.as_ref())
+        .await
+        .map_err(|e| format!("source: {e}"))?;
+    let slot: Option<Option<String>> =
+        sqlx::query_scalar("SELECT wal_status FROM pg_replication_slots WHERE slot_name = $1")
+            .bind(spec.etl_pipeline_id.apply_slot_name())
+            .fetch_optional(&mut source)
+            .await
+            .map_err(|e| format!("source: {e}"))?;
+    let _ = source.close().await;
+    match slot {
+        None => Err(format!(
+            "missing replication state: {synced} table(s) are synchronized but apply slot {} \
+             does not exist; refusing to start, because ETL would create a fresh slot and skip \
+             the WAL in between",
+            spec.etl_pipeline_id.apply_slot_name()
+        )),
+        Some(Some(status)) if status == "lost" => Err(format!(
+            "missing replication state: apply slot {} lost required WAL",
+            spec.etl_pipeline_id.apply_slot_name()
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Read-only: no slot of this pipeline is active on the source and no
+/// ClickHouse query touches its database. Run after the run's task ended.
+async fn quiescence(spec: &PipelineSpec, resolver: &dyn SecretResolver) -> Result<String, String> {
+    let DestinationConfig::Clickhouse(ch) = &spec.destination;
+    let mut redactor = Redactor::new();
+    let source_secret = resolve(resolver, spec.source.password.as_ref(), "source", &mut redactor)
+        .map_err(|e| e.to_string())?;
+    let ch_secret = resolve(resolver, ch.password.as_ref(), "destination", &mut redactor)
+        .map_err(|e| e.to_string())?;
+    let (apply, table_sync) = slot_patterns(spec);
+    let mut source = pg_connect(&spec.source, source_secret.as_ref())
+        .await
+        .map_err(|e| redactor.redact(&format!("source unreachable: {e}")))?;
+    let active: Vec<String> = sqlx::query_scalar(
+        "SELECT slot_name::text FROM pg_replication_slots WHERE active \
+         AND (slot_name = $1 OR slot_name LIKE $2)",
+    )
+    .bind(&apply)
+    .bind(&table_sync)
+    .fetch_all(&mut source)
+    .await
+    .map_err(|e| redactor.redact(&format!("source: {e}")))?;
+    let _ = source.close().await;
+    if !active.is_empty() {
+        return Err(format!("source slot(s) still active: {}", active.join(", ")));
+    }
+    let mut client = clickhouse::Client::default().with_url(&ch.url).with_user(&ch.user);
+    if let Some(secret) = &ch_secret {
+        client = client.with_password(secret.expose());
+    }
+    let running: u64 = client
+        .query(
+            "SELECT count() FROM system.processes WHERE query_id != queryID() \
+             AND (current_database = ? OR position(query, ?) > 0)",
+        )
+        .bind(&ch.database)
+        .bind(format!("{}.", ch.database))
+        .fetch_one()
+        .await
+        .map_err(|e| redactor.redact(&format!("destination unreachable: {e}")))?;
+    if running > 0 {
+        return Err(format!("{running} ClickHouse query(ies) still running on {}", ch.database));
+    }
+    Ok(format!(
+        "no active slot matching {apply} or {table_sync}; no ClickHouse query on {}",
+        ch.database
+    ))
 }
 
 pub async fn prepare_source(

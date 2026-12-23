@@ -138,6 +138,16 @@ pub struct ControllerSettings {
     pub poll_backoff_initial_ms: u64,
     #[serde(default = "default_poll_backoff_max")]
     pub poll_backoff_max_ms: u64,
+    /// Interval between handover coordinator passes.
+    #[serde(default = "default_handover_interval")]
+    pub handover_interval_ms: u64,
+    /// Handovers advanced concurrently in one pass.
+    #[serde(default = "default_concurrency")]
+    pub handover_concurrency: usize,
+}
+
+fn default_handover_interval() -> u64 {
+    1_000
 }
 
 fn default_listen() -> SocketAddr {
@@ -196,6 +206,8 @@ impl Default for ControllerSettings {
             rpc_concurrency_per_worker: default_rpc_concurrency(),
             poll_backoff_initial_ms: default_poll_backoff_initial(),
             poll_backoff_max_ms: default_poll_backoff_max(),
+            handover_interval_ms: default_handover_interval(),
+            handover_concurrency: default_concurrency(),
         }
     }
 }
@@ -218,6 +230,10 @@ impl ControllerSettings {
 
     pub fn poll_interval(&self) -> Duration {
         Duration::from_millis(self.poll_interval_ms)
+    }
+
+    pub fn handover_interval(&self) -> Duration {
+        Duration::from_millis(self.handover_interval_ms)
     }
 
     pub fn rpc_timeout(&self) -> Duration {
@@ -273,6 +289,16 @@ impl AppConfig {
             (100..=60_000).contains(&c.reconcile_interval_ms),
             "controller.reconcile_interval_ms",
             "must be between 100 and 60000",
+        );
+        check(
+            (50..=60_000).contains(&c.handover_interval_ms),
+            "controller.handover_interval_ms",
+            "must be between 50 and 60000",
+        );
+        check(
+            (1..=64).contains(&c.handover_concurrency),
+            "controller.handover_concurrency",
+            "must be between 1 and 64",
         );
         check(
             (1..=64).contains(&c.action_concurrency),

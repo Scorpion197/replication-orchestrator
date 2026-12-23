@@ -23,10 +23,18 @@ pub struct AgentConfig {
     pub listen: SocketAddr,
     #[serde(default = "default_max_pipelines")]
     pub max_pipelines: usize,
+    /// Retirement tombstones kept for this process's whole life. When full,
+    /// new retirements are refused until the worker restarts.
+    #[serde(default = "default_max_retired")]
+    pub max_retired_assignments: usize,
 }
 
 fn default_max_pipelines() -> usize {
     256
+}
+
+fn default_max_retired() -> usize {
+    1024
 }
 
 /// Worker ids: 1-63 characters of `[a-z0-9_-]`, starting with a letter or digit.
@@ -71,6 +79,12 @@ impl ManagedConfig {
         }
         if !(1..=4096).contains(&self.agent.max_pipelines) {
             issues.push(ConfigIssue::new("agent.max_pipelines", "must be between 1 and 4096"));
+        }
+        if !(1..=65_536).contains(&self.agent.max_retired_assignments) {
+            issues.push(ConfigIssue::new(
+                "agent.max_retired_assignments",
+                "must be between 1 and 65536",
+            ));
         }
         issues.extend(self.profiles.validate());
         if issues.is_empty() { Ok(()) } else { Err(ConfigError::new(issues)) }

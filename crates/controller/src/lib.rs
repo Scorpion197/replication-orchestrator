@@ -2,6 +2,7 @@ pub mod api;
 pub mod assess;
 pub mod config;
 pub mod fleet;
+pub mod handover;
 pub mod plane;
 pub mod profiles;
 pub mod reconciler;

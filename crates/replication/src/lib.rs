@@ -1,4 +1,8 @@
-use std::{fmt, future::Future, sync::Arc};
+use std::{
+    fmt,
+    future::Future,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use ro_common::{PipelineSpec, RunId};
 use tokio::sync::oneshot;
@@ -19,6 +23,30 @@ pub trait ReplicationRuntime: Send + Sync + fmt::Debug + 'static {
         spec: Arc<PipelineSpec>,
         ctx: RunContext,
     ) -> impl Future<Output = Result<(), ReplicationError>> + Send + 'static;
+
+    /// Read-only check, run after a run's task has ended, that none of the
+    /// pipeline's external operations is still outstanding (source slots
+    /// released, no destination query in flight). `Err` explains what is not.
+    fn verify_quiescence(
+        &self,
+        spec: Arc<PipelineSpec>,
+    ) -> impl Future<Output = Result<String, String>> + Send + 'static;
+}
+
+/// Set by a runtime when a run ends without its completion contract holding
+/// (for example a forced drain): an external write may still be outstanding.
+#[derive(Debug, Clone, Default)]
+pub struct EffectsReport(Arc<Mutex<Option<String>>>);
+
+impl EffectsReport {
+    pub fn unresolved(&self, reason: impl Into<String>) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.get_or_insert_with(|| reason.into());
+    }
+
+    pub fn get(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
 }
 
 #[derive(Debug)]
@@ -26,6 +54,7 @@ pub struct RunContext {
     pub run_id: RunId,
     pub shutdown: CancellationToken,
     pub ready: ReadySignal,
+    pub effects: EffectsReport,
 }
 
 #[derive(Debug)]

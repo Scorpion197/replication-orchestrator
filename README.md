@@ -4,7 +4,7 @@ A fault-tolerant control plane for PostgreSQL replication pipelines, built in
 Rust on top of [Supabase ETL](https://github.com/supabase/etl). This is an
 independent project, not Supabase's managed control plane.
 
-**Status: Milestone 3, the distributed execution boundary.**
+**Status: Milestone 5, safe recovery and handover.**
 
 - **M1 (runtime).** A worker embeds Supabase ETL and supervises many
   independent PostgreSQL → ClickHouse pipelines, with local uniqueness,
@@ -17,15 +17,23 @@ independent project, not Supabase's managed control plane.
   statically, and every process incarnation must be authorized. Commands are
   idempotent and generation-ordered. A replaced worker is recovered only
   through an explicit operator action.
+- **M4 (placement).** Automatic initial placement with source slot budgets,
+  worker execution limits and a durable admission queue.
+- **M5 (handover).** A bound pipeline can move to another worker:
+  break-before-make, with a target hold, an irreversible retirement on the
+  origin, verified quiescence, and an atomic cutover. Also assisted crash
+  recovery with operator evidence, and worker drain.
 
 Healthy replication never depends on the controller, its database or the
-management network. There is no automatic placement, failover or fencing yet
-(see [the roadmap](docs/milestone3.md#16-roadmap-after-m3)).
+management network. Nothing moves on a missed heartbeat, and there is no
+fencing (see [the roadmap](docs/milestone5.md#20-roadmap-and-review)).
 
 - [docs/architecture.md](docs/architecture.md): control plane, reconciliation, runtime, concurrency
 - [docs/guarantees.md](docs/guarantees.md): invariants with test evidence, crash windows, limitations
 - [docs/protocol.md](docs/protocol.md): the worker gRPC protocol
-- [docs/decisions.md](docs/decisions.md): design decisions (answers M3 §15, M2 §14, M1 §7)
+- [docs/handover-safety.md](docs/handover-safety.md): ETL shutdown and recovery investigation, safety contract, M5 §19 answers
+- [docs/decisions.md](docs/decisions.md): design decisions (M5, answers M4 §15, M3 §15, M2 §14, M1 §7)
+- [docs/manual-testing-m5.md](docs/manual-testing-m5.md): step-by-step handover, recovery and drain tests
 - [docs/manual-testing-m3.md](docs/manual-testing-m3.md): step-by-step tests with two workers
 - [docs/manual-testing.md](docs/manual-testing.md): step-by-step worker (M1) tests
 - [docs/milestone1.md](docs/milestone1.md), [docs/milestone2.md](docs/milestone2.md), [docs/milestone3.md](docs/milestone3.md): the specifications
@@ -40,6 +48,7 @@ crates/worker/        ro-worker: PipelineManager + supervisor, agent (managed mo
   tests/lifecycle.rs        M1 UT-01..UT-15 (fake runtime, no infrastructure)
   tests/agent.rs            M3 W01, W03..W15 (fake runtime)
   tests/etl_integration.rs  M1 IT-01..IT-09 (real databases; #[ignore])
+  (agent.rs also holds M5 m5_w01..m5_w14: retirement and tombstones)
 crates/store/         ro-store: orchestration schema + migrations, Catalog trait, PgStore, MemStore
   migrations/               versioned SQL (sqlx::migrate!)
   tests/pg.rs               DB-01..DB-07, M3 C01 (orchestration-db; #[ignore])
@@ -47,6 +56,8 @@ crates/controller/    ro-controller: API, fleet (pollers), per-worker reconciler
   tests/distributed.rs      M3 C02..C20 + M2 regressions (in-process workers, no infrastructure)
   tests/api_pg.rs           DB-08..DB-11 (orchestration-db + in-process workers; #[ignore])
   tests/e2e.rs              M3 E01..E12 (real controller and worker processes, real ETL; #[ignore])
+  tests/handover.rs         M5 C02..C27 (in-process workers, no infrastructure)
+  tests/e2e_m5.rs           M5 E01..E14 (real ETL handovers; #[ignore])
 config/               controller.toml (roster), worker-a.toml, worker-b.toml, demo.toml (M1), local.env.example
 infra/                init SQL for the Compose services, Toxiproxy config
 scripts/              setup / agent / controller / cp (API client) / partition / counts / add-rows / worker / demo / reset
@@ -161,6 +172,12 @@ Results of those manual fault tests on the reference machine:
 | PUT | `/v1/pipelines/{id}/assignment` | 200 | body `{"worker_id"}`; only while stopped and unbound; replay is a no-op; 409 `assignment_rejected`, 404 `worker_not_found` |
 | GET | `/v1/workers`, `/v1/workers/{id}` | 200 | status, authorized and observed incarnation, capacity, freshness, bound pipelines |
 | POST | `/v1/workers/{id}/recover` | 200 | body `{expected_incarnation, replacement_incarnation, previous_process_terminated: true, reason, acknowledge_uncertainty?}`; 409 `recovery_rejected` |
+| POST | `/v1/pipelines/{id}/handover` | 202 new, 200 replay | body `{mode: planned\|recovery, target_worker_id?, expected_assignment_id, expected_assignment_generation, request_id, reason}`; 409 `handover_rejected` |
+| GET | `/v1/handovers`, `/v1/handovers/{id}` | 200 | `?active=true&limit=`; phase, origin, target, blocker, evidence; events on the single view |
+| POST | `/v1/handovers/{id}/cancel` | 200 | only before `retiring_origin`; replay is a no-op; 409 afterwards |
+| POST | `/v1/handovers/{id}/recovery-evidence` | 200 | structured evidence ([manual-testing-m5.md](docs/manual-testing-m5.md#test-5-crash-recovery-with-evidence)); 409 if incomplete or the origin still answers |
+| GET | `/v1/pipelines/{id}/assignments` | 200 | current and retired assignments |
+| POST | `/v1/workers/{id}/drain`, `/undrain` | 202 / 200 | maintenance on/off; drain requests a handover per binding |
 | GET | `/healthz` | 200 | liveness |
 | GET | `/readyz` | 200 / 503 | store reachable, reconciler running, accepting requests |
 
@@ -290,15 +307,16 @@ credentials embedded in URLs, and invalid capacity or shutdown settings.
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                     # unit, agent (W*), distributed (C02..C20) tests; no infrastructure
+cargo test --workspace                     # unit, agent (W*), distributed, placement and handover tests; no infrastructure
 
 # Database-backed suites, excluded from the default run:
 docker compose up -d --wait
 cargo test -p ro-worker --test etl_integration -- --ignored                 # M1 IT-01..IT-09
-cargo test -p ro-store --test pg -- --ignored                               # DB-01..DB-07, C01, M4 C01..C06/C24/C25
+cargo test -p ro-store --test pg -- --ignored                               # DB-01..DB-07, C01, M4 and M5 store tests
 cargo test -p ro-controller --test api_pg -- --ignored                      # DB-08..DB-11
 cargo test -p ro-controller --test e2e -- --ignored --test-threads=2        # M3 E01..E12
 cargo test -p ro-controller --test e2e_m4 -- --ignored --test-threads=2     # M4 E01..E10 (two clusters)
+cargo test -p ro-controller --test e2e_m5 -- --ignored --test-threads=2     # M5 E01..E14 (handover, real ETL)
 cargo run --release -p ro-scheduler --example bench                          # policy timings
 ```
 
@@ -317,10 +335,12 @@ the `RO_*_PASSWORD` variables.
 
 Results on the reference machine (observations, not performance claims):
 
-- `cargo test --workspace` passes 118 tests and ignores 42.
+- `cargo test --workspace` passes 159 tests and ignores 55.
+- The handover suite (27 tests) takes about 0.6 s. The agent suite (28 tests, with M5 retirement) takes about 2 s.
 - The placement suite (22 tests) takes about 0.3 s, and the scheduler policy suite (14 tests) is instant.
-- The distributed suite (23 tests) takes about 0.4 s. The agent suite (14 tests) takes about 0.1 s.
-- The store suite passes 16 of 16 in about 2.5 s, and api_pg passes 4 of 4 in about 1.6 s.
+- The distributed suite (23 tests) takes about 0.4 s.
+- The store suite passes 23 of 23 in about 4.3 s, and api_pg passes 4 of 4 in about 1.7 s.
+- The M5 end-to-end suite passes 7 of 7 tests, covering E01-E04, E07, E09, E10 and E12-E14, in about 50 s (real ETL, ClickHouse, killed and partitioned workers).
 - The M4 end-to-end suite passes 5 of 5 in about 26 s, with two source clusters and three workers.
 - The M3 end-to-end suite passes 8 of 8 tests, covering E01-E12, in about 36 s.
   - It spawns real `ro-worker serve` and `ro-controller` processes.
@@ -340,9 +360,10 @@ keeps volumes, slots and ETL state, so the next start resumes.
 
 Full list in [docs/guarantees.md](docs/guarantees.md#known-limitations).
 
-- **Single controller, bindings never move.**
+- **Single controller, explicit moves only.**
   - Run one `ro-controller`.
-  - A pipeline is bound once, manually or by placement, and never moved.
+  - A binding changes only by an explicit handover, never by a missed heartbeat.
+  - A handover stops the pipeline before it starts elsewhere: expect a short interruption.
   - Slot budgets are logical quotas from configuration. They are not observed slots.
   - Do not run an M1 `ro-worker run` with the same ETL identities.
 - **No fencing.**
@@ -356,8 +377,8 @@ Full list in [docs/guarantees.md](docs/guarantees.md#known-limitations).
 
 - Delivery is at-least-once (inherited from ETL). Validate the destination
   through `__current` views, not raw row counts.
-- Duplicate prevention is local to one process. Nothing stops a second
-  process from starting the same pipeline; safe takeover is M5.
+- Duplicate prevention is local to one process. Across workers it comes from
+  retirement and quiescence evidence, not from fencing in the destination.
 - `Running` means ETL's `Pipeline::start()` returned. It does not mean the
   initial copy finished or that the destination is caught up.
 - A pipeline whose execution panicked or had to be force-cancelled is

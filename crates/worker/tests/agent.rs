@@ -1,5 +1,6 @@
-//! Managed-mode agent tests with the fake runtime (W01, W03..W15).
-//! W02 (protocol version and malformed commands) is in the protocol crate.
+//! Managed-mode agent tests with the fake runtime (W01, W03..W15), and the
+//! M5 retirement tests (m5_w01..m5_w14). W02 (protocol version and malformed
+//! commands) is in the protocol crate.
 
 use std::time::Duration;
 
@@ -7,7 +8,10 @@ use ro_common::{
     DestinationProfile, LifecycleState, PipelineDefinition, PipelineId, PostgresEndpoint,
     ProfilesConfig, RuntimeOptions, SecretRef, ShutdownPolicy, WorkerSettings, profiles::scopes,
 };
-use ro_protocol::{ApplyOutcome, Intent, IntentCommand, WorkerApi};
+use ro_protocol::{
+    ApplyOutcome, Intent, IntentCommand, RetireCommand, RetireOutcome, Retirement, RetirementState,
+    WorkerApi,
+};
 use ro_replication::fake::{Behavior, FakeRun, FakeRuns, FakeRuntime, OnShutdown};
 use ro_worker::{Agent, AgentSettings, PipelineManager};
 
@@ -76,7 +80,7 @@ fn harness(max_active: usize, max_pipelines: usize) -> H {
     let agent = Agent::new(
         manager.clone(),
         profiles(),
-        AgentSettings { worker_id: WORKER.into(), max_pipelines },
+        AgentSettings { worker_id: WORKER.into(), max_pipelines, max_retired_assignments: 8 },
         ro_worker::new_incarnation(),
     );
     H { agent, manager, fake, runs }
@@ -99,6 +103,57 @@ impl H {
             generation,
             intent,
             definition: definition(id),
+            assignment_generation: 1,
+        }
+    }
+
+    fn cmd_for(
+        &self,
+        id: &str,
+        assignment: &str,
+        agen: u64,
+        generation: u64,
+        intent: Intent,
+    ) -> IntentCommand {
+        let mut c = self.cmd(id, generation, intent);
+        c.assignment_id = assignment.into();
+        c.assignment_generation = agen;
+        c.command_id =
+            IntentCommand::command_id_for(assignment, self.agent.incarnation(), generation, intent);
+        c
+    }
+
+    fn retire_cmd(&self, id: &str, assignment: &str, agen: u64, handover: &str) -> RetireCommand {
+        RetireCommand {
+            pipeline_id: PipelineId::new(id).unwrap(),
+            assignment_id: assignment.into(),
+            assignment_generation: agen,
+            worker_id: WORKER.into(),
+            incarnation: self.agent.incarnation().into(),
+            handover_id: handover.into(),
+            command_id: RetireCommand::command_id_for(
+                handover,
+                assignment,
+                self.agent.incarnation(),
+            ),
+            definition: definition(id),
+        }
+    }
+
+    fn retirement(&self, assignment: &str) -> Option<Retirement> {
+        self.agent.snapshot().unwrap().retirement(assignment).cloned()
+    }
+
+    /// Waits until the retirement leaves `Retiring`.
+    async fn settled(&self, assignment: &str) -> Retirement {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let r = self.retirement(assignment).expect("tombstone");
+            if r.state != RetirementState::Retiring {
+                return r;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "retirement never settled: {r:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -390,4 +445,239 @@ async fn w15_a_new_incarnation_rejects_commands_for_the_old_one() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(new.fake.started(), 0);
     assert!(new.agent.snapshot().unwrap().executions.is_empty());
+}
+
+// ---- M5: assignment retirement -------------------------------------------
+
+const A1: &str = "orders@worker-a/a1";
+const A3: &str = "orders@worker-a/a3";
+
+async fn running_under(h: &mut H, assignment: &str, agen: u64, generation: u64) -> FakeRun {
+    let c = h.cmd_for("orders", assignment, agen, generation, Intent::Running);
+    assert_eq!(h.agent.apply_command(c).outcome, ApplyOutcome::Accepted);
+    let run = h.next_run().await;
+    h.wait_state("orders", LifecycleState::Running).await;
+    run
+}
+
+#[tokio::test]
+async fn m5_w01_retiring_a_running_assignment_stops_it_once_and_verifies() {
+    let mut h = harness(2, 16);
+    let run = running_under(&mut h, A1, 1, 2).await;
+    let result = h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    assert_eq!(result.outcome, RetireOutcome::Recognized);
+    assert_eq!(result.retirement.as_ref().unwrap().state, RetirementState::Retiring);
+    assert!(run.shutdown_requested());
+    let r = h.settled(A1).await;
+    assert_eq!(r.state, RetirementState::Retired, "{r:?}");
+    assert_eq!(r.last_run, Some(run.run_id));
+    assert!(r.cleanup_confirmed && r.unresolved_effects.is_none());
+    assert_eq!(h.fake.probes(), 1);
+    assert_eq!(h.fake.started(), 1);
+}
+
+#[tokio::test]
+async fn m5_w02_retiring_a_starting_run_leaves_no_orphan() {
+    let mut h = harness(2, 16);
+    h.fake.set_default(Behavior { auto_ready: false, ..Default::default() });
+    let c = h.cmd_for("orders", A1, 1, 2, Intent::Running);
+    assert_eq!(h.agent.apply_command(c).outcome, ApplyOutcome::Accepted);
+    let run = h.next_run().await;
+    h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    assert!(run.shutdown_requested());
+    run.ready();
+    assert_eq!(h.settled(A1).await.state, RetirementState::Retired);
+    assert_eq!(h.fake.active(), 0);
+    let late = h.cmd_for("orders", A1, 1, 3, Intent::Running);
+    assert_eq!(h.agent.apply_command(late).outcome, ApplyOutcome::AssignmentRetired);
+}
+
+#[tokio::test]
+async fn m5_w03_retiring_an_absent_assignment_installs_a_tombstone() {
+    let h = harness(2, 16);
+    let result = h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    let r = result.retirement.unwrap();
+    assert_eq!(r.state, RetirementState::Retired);
+    assert_eq!(r.last_run, None);
+    let delayed = h.cmd_for("orders", A1, 1, 2, Intent::Running);
+    assert_eq!(h.agent.apply_command(delayed).outcome, ApplyOutcome::AssignmentRetired);
+    assert_eq!(h.fake.started(), 0);
+    assert_eq!(h.fake.probes(), 0, "nothing ran, nothing to probe");
+}
+
+#[tokio::test]
+async fn m5_w04_w12_duplicate_retirement_returns_the_same_record() {
+    let mut h = harness(2, 16);
+    let run = running_under(&mut h, A1, 1, 2).await;
+    h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    let first = h.settled(A1).await;
+    // The reply was lost: the replay and a later poll show the same result.
+    let replay = h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    assert_eq!(replay.outcome, RetireOutcome::Recognized);
+    assert_eq!(replay.retirement.unwrap(), first);
+    assert_eq!(h.retirement(A1).unwrap(), first);
+    assert_eq!(h.fake.probes(), 1);
+    assert!(run.shutdown_requested());
+    assert_eq!(h.agent.snapshot().unwrap().retirements.len(), 1);
+}
+
+#[tokio::test]
+async fn m5_w05_late_starts_with_any_intent_generation_are_refused() {
+    let mut h = harness(2, 16);
+    running_under(&mut h, A1, 1, 4).await;
+    h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    h.settled(A1).await;
+    for generation in [3, 4, 5, 99] {
+        let late = h.cmd_for("orders", A1, 1, generation, Intent::Running);
+        assert_eq!(h.agent.apply_command(late).outcome, ApplyOutcome::AssignmentRetired);
+    }
+    assert_eq!(h.fake.started(), 1);
+}
+
+#[tokio::test]
+async fn m5_w06_a_start_admitted_before_the_barrier_is_covered() {
+    let mut h = harness(2, 16);
+    h.fake.set_default(Behavior { auto_ready: false, ..Default::default() });
+    let c = h.cmd_for("orders", A1, 1, 2, Intent::Running);
+    h.agent.apply_command(c);
+    let run = h.next_run().await;
+    let r = h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1")).retirement.unwrap();
+    assert_eq!(r.last_run, Some(run.run_id));
+    assert!(run.shutdown_requested());
+    assert_eq!(h.settled(A1).await.state, RetirementState::Retired);
+}
+
+#[tokio::test]
+async fn m5_w07_failed_cleanup_never_retires_and_keeps_the_barrier() {
+    let mut h = harness(2, 16);
+    let run = running_under(&mut h, A1, 1, 2).await;
+    run.set_on_shutdown(OnShutdown::Ignore);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    let r = h.settled(A1).await;
+    assert_eq!(r.state, RetirementState::Blocked);
+    assert!(!r.cleanup_confirmed, "{r:?}");
+    let replay = h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    assert_eq!(replay.retirement.unwrap().state, RetirementState::Blocked);
+    let late = h.cmd_for("orders", A1, 1, 3, Intent::Running);
+    assert_eq!(h.agent.apply_command(late).outcome, ApplyOutcome::AssignmentRetired);
+    assert_eq!(h.fake.probes(), 0, "an unconfirmed cleanup is never probed into success");
+}
+
+#[tokio::test]
+async fn m5_w08_unresolved_external_effects_block_retirement() {
+    let mut h = harness(2, 16);
+    let run = running_under(&mut h, A1, 1, 2).await;
+    run.leave_unresolved("insert in flight");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    let r = h.settled(A1).await;
+    assert_eq!(r.state, RetirementState::Blocked);
+    assert_eq!(r.unresolved_effects.as_deref(), Some("insert in flight"));
+    // A replay cannot turn unresolved effects into success.
+    h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    assert_eq!(h.settled(A1).await.state, RetirementState::Blocked);
+    assert_eq!(h.fake.probes(), 0);
+
+    // Tasks joined cleanly, but the probe still sees an outstanding query.
+    let mut h = harness(2, 16);
+    running_under(&mut h, A1, 1, 2).await;
+    let id = PipelineId::new("orders").unwrap();
+    h.fake.set_outstanding(&id, Some("1 ClickHouse query still running"));
+    h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    let r = h.settled(A1).await;
+    assert_eq!(r.state, RetirementState::Blocked);
+    assert!(r.detail.contains("still running"), "{r:?}");
+    // Once it resolves, a replay re-verifies; the barrier was never lifted.
+    h.fake.set_outstanding(&id, None);
+    h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    assert_eq!(h.settled(A1).await.state, RetirementState::Retired);
+}
+
+#[tokio::test]
+async fn m5_w09_a_delayed_retirement_of_an_older_assignment_spares_the_current_one() {
+    let mut h = harness(2, 16);
+    running_under(&mut h, A1, 1, 2).await;
+    h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    h.settled(A1).await;
+    let run = running_under(&mut h, A3, 3, 2).await;
+    // A retirement for generation 2 that never reached this worker arrives late.
+    let late = h.agent.retire_command(h.retire_cmd("orders", "orders@worker-a/a2", 2, "h2"));
+    assert_eq!(late.retirement.unwrap().state, RetirementState::Retired);
+    assert!(!run.shutdown_requested());
+    let status = h.manager.status(&PipelineId::new("orders").unwrap()).unwrap();
+    assert_eq!(status.state, LifecycleState::Running);
+}
+
+#[tokio::test]
+async fn m5_w10_wrong_target_or_conflicting_retirements_change_nothing() {
+    let mut h = harness(2, 16);
+    let run = running_under(&mut h, A1, 1, 2).await;
+    let mut other = h.retire_cmd("orders", A1, 1, "h1");
+    other.worker_id = "worker-b".into();
+    let mut old = h.retire_cmd("orders", A1, 1, "h1");
+    old.incarnation = "older".into();
+    let mut payload = h.retire_cmd("orders", A1, 1, "h1");
+    payload.definition.publication = "other_pub".into();
+    for c in [other, old] {
+        assert_eq!(h.agent.retire_command(c).outcome, RetireOutcome::WrongTarget);
+    }
+    assert_eq!(h.agent.retire_command(payload).outcome, RetireOutcome::Conflict);
+    assert!(!run.shutdown_requested());
+    assert!(h.agent.snapshot().unwrap().retirements.is_empty());
+
+    h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    let second = h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h2"));
+    assert_eq!(second.outcome, RetireOutcome::Conflict);
+    assert_eq!(h.settled(A1).await.handover_id, "h1");
+}
+
+#[tokio::test]
+async fn m5_w11_a_newer_assignment_may_return_to_the_same_worker() {
+    let mut h = harness(2, 16);
+    running_under(&mut h, A1, 1, 2).await;
+    h.agent.retire_command(h.retire_cmd("orders", A1, 1, "h1"));
+    h.settled(A1).await;
+    // A2 lived on another worker; A3 brings the pipeline back here.
+    let run = running_under(&mut h, A3, 3, 2).await;
+    assert!(!run.shutdown_requested());
+    let inventory = h.agent.snapshot().unwrap();
+    assert_eq!(inventory.get(&PipelineId::new("orders").unwrap()).unwrap().assignment_id, A3);
+    assert!(inventory.retirement(A1).is_some(), "the old tombstone stays");
+    assert_eq!(h.fake.max_active_for(&PipelineId::new("orders").unwrap()), 1);
+    // An older assignment can never come back.
+    let stale = h.cmd_for("orders", "orders@worker-a/a0", 0, 9, Intent::Running);
+    assert_eq!(h.agent.apply_command(stale).outcome, ApplyOutcome::AssignmentRetired);
+}
+
+#[tokio::test]
+async fn m5_w11_a_newer_assignment_cannot_replace_a_live_one() {
+    let mut h = harness(2, 16);
+    let run = running_under(&mut h, A1, 1, 2).await;
+    let c = h.cmd_for("orders", A3, 3, 2, Intent::Running);
+    assert_eq!(h.agent.apply_command(c).outcome, ApplyOutcome::Conflict);
+    assert!(!run.shutdown_requested());
+}
+
+#[tokio::test]
+async fn m5_w13_a_new_process_rejects_retirements_for_the_old_one() {
+    let h = harness(2, 16);
+    let mut old = h.retire_cmd("orders", A1, 1, "h1");
+    old.incarnation = "the-previous-process".into();
+    assert_eq!(h.agent.retire_command(old).outcome, RetireOutcome::WrongTarget);
+    assert!(h.agent.snapshot().unwrap().retirements.is_empty());
+}
+
+#[tokio::test]
+async fn m5_w14_full_tombstone_history_refuses_instead_of_evicting() {
+    let h = harness(2, 16);
+    for n in 0..8 {
+        let r = h.agent.retire_command(h.retire_cmd("orders", &format!("a{n}"), n + 1, "h"));
+        assert_eq!(r.outcome, RetireOutcome::Recognized);
+    }
+    let full = h.agent.retire_command(h.retire_cmd("orders", "a8", 9, "h"));
+    assert_eq!(full.outcome, RetireOutcome::HistoryFull);
+    assert_eq!(h.agent.snapshot().unwrap().retirements.len(), 8);
+    let first = h.cmd_for("orders", "a0", 1, 2, Intent::Running);
+    assert_eq!(h.agent.apply_command(first).outcome, ApplyOutcome::AssignmentRetired);
 }

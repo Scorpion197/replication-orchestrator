@@ -1,8 +1,55 @@
-# Decision record (Milestones 1-4)
+# Decision record (Milestones 1-5)
 
-Short records of decisions and trade-offs. The first section answers the M4
-design questions (milestone4.md §15), followed by the M3 (§15), M2 (§14) and
-M1 (§7) answers.
+Short records of decisions and trade-offs. The M5 design questions
+(milestone5.md §19) are answered in [handover-safety.md](handover-safety.md#4-answers-to-m5-19),
+next to the ETL investigation they depend on. This file starts with the other
+M5 decisions, then the M4 (§15), M3 (§15), M2 (§14) and M1 (§7) answers.
+
+## Decisions (M5)
+
+- **Break-before-make.** The target never starts before the origin is retired
+  and quiet. The interruption this costs is accepted. Make-before-break would
+  need fencing in ClickHouse and the state store.
+- **One workflow, three uses.** Planned moves, assisted recovery and drain all
+  use the same `handovers` record and the same phases. Drain only creates
+  planned handovers with request id `drain/<worker>/<assignment>`.
+- **Phases plus a blocker.** The phase is durable progress. The blocker is
+  only the latest reason it cannot advance. A timeout sets a blocker and never
+  moves a phase back.
+- **The freeze is a column.** `pipelines.dispatch_frozen_by` is set in the same
+  transaction as `retiring_origin` (or `awaiting_evidence`). Dispatch,
+  admission and release check it in SQL, so no reconciler race can reopen the
+  origin.
+- **Assignment changes only by cutover.** A trigger allows a new assignment
+  only with generation + 1, a new id, origin `handover` and the old id already
+  in `assignment_history`.
+- **Holds are rows.** `target_holds` rows count in the worker budget, like
+  execution reservations. The cutover deletes the hold and, only for an
+  eligible Running intent, inserts one execution reservation.
+- **Lock order.** Worker budget row, then pipeline, then handover. This is the
+  M4 order with the handover added last.
+- **Evidence is structured.** Recovery evidence names the incarnation, the
+  process and three effect checks (source sessions, destination writes, state
+  store). The controller refuses it while that incarnation still answers.
+  Text fields are clipped to 500 bytes. No hosts or credentials are stored.
+- **Planned needs a live origin at request time.** The request is refused
+  (409) if the origin is not freshly observed, or lacks `retirement/v1`. Once
+  requested, the workflow waits through later outages.
+- **Recovery mode is refused while the origin answers.** It would bypass a
+  retirement the origin can still perform.
+- **Feature flag.** Workers advertise `retirement/v1`. Protocol version stays 1:
+  new fields are optional and old controllers ignore them.
+- **Return to a worker.** A worker may replace an old entry with a new
+  assignment only if the old one has a tombstone, the new generation is
+  higher, the definition is equal and the old run is not active.
+- **Stopped moves also reserve.** A stopped pipeline still takes a target hold
+  first. It may wait for capacity it will not use; the hold is released at
+  cutover. This keeps one code path.
+- **No retargeting.** After retirement is sent, the target is fixed. A target
+  outage strands the workflow until the target is back or recovered.
+- **M3 same-worker recovery is unchanged.** It still trusts the operator for
+  external effects. M5 adds the probe and the effects report, but does not
+  enforce them there.
 
 ## Answers to M4 spec §15
 

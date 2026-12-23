@@ -4,7 +4,8 @@ use tonic::{Code, Request, Status, transport::Channel};
 
 use crate::{
     ApplyResult, CallError, IntentCommand, Inventory, MAX_MESSAGE_BYTES, PROTOCOL_VERSION,
-    WorkerApi, WorkerInfo, convert, pb, pb::worker_service_client::WorkerServiceClient,
+    RetireCommand, RetireResult, WorkerApi, WorkerInfo, convert, pb,
+    pb::worker_service_client::WorkerServiceClient,
 };
 
 /// gRPC client for one worker endpoint. Every call has a deadline; the
@@ -73,5 +74,12 @@ impl WorkerApi for GrpcWorker {
         let response =
             self.client.clone().apply_intent(request).await.map_err(|s| call_error(&s))?;
         convert::result_from_pb(response.into_inner()).map_err(|e| malformed("apply", &e))
+    }
+
+    async fn retire(&self, command: RetireCommand) -> Result<RetireResult, CallError> {
+        let request = self.request(convert::retire_to_pb(&command));
+        let response =
+            self.client.clone().retire_assignment(request).await.map_err(|s| call_error(&s))?;
+        convert::retire_result_from_pb(response.into_inner()).map_err(|e| malformed("retire", &e))
     }
 }

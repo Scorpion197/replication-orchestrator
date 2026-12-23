@@ -122,6 +122,22 @@ impl Assessment {
 /// Compares committed intent with one observation. Pure: the API uses it to
 /// report status, the reconciler to choose an action.
 pub fn assess(input: &Inputs<'_>) -> Assessment {
+    let mut out = assess_intent(input);
+    // A handover owns this assignment from the moment retirement may have
+    // been sent: no start, stop or release from ordinary reconciliation.
+    if let Some(handover) = &input.record.dispatch_frozen_by {
+        out.action = Action::None;
+        out.release = false;
+        out.condition = Condition::Pending;
+        out.reason = "handover_in_progress";
+        out.detail = Some(format!(
+            "handover {handover} is retiring this assignment; the workflow owns it until cutover"
+        ));
+    }
+    out
+}
+
+fn assess_intent(input: &Inputs<'_>) -> Assessment {
     use Condition as C;
     let record = input.record;
     let (incarnation, info, execution) = match input.placement {
@@ -335,6 +351,7 @@ mod tests {
             assignment: Some(Assignment {
                 worker_id: "w".into(),
                 assignment_id: "as".into(),
+                generation: 1,
                 assigned_at: Utc::now(),
                 origin: ro_store::AssignmentOrigin::Manual,
             }),
@@ -344,6 +361,8 @@ mod tests {
             execution_reservation: None,
             placement: None,
             queue: None,
+            handover: None,
+            dispatch_frozen_by: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -371,6 +390,7 @@ mod tests {
                 at: SystemTime::now(),
             }),
             cleanup: CleanupState::Confirmed,
+            unresolved_effects: None,
             version: 1,
         }
     }
@@ -386,6 +406,8 @@ mod tests {
             draining: false,
             started_at: SystemTime::now(),
             profiles: Default::default(),
+            features: Default::default(),
+            max_retired_assignments: 64,
         }
     }
 

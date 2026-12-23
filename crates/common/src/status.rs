@@ -106,6 +106,9 @@ pub struct PipelineStatus {
     pub run: Option<RunInfo>,
     pub last_error: Option<ErrorReport>,
     pub cleanup: CleanupState,
+    /// The last run ended, but the runtime could not establish that all of
+    /// its external effects completed (forced drain, error exit).
+    pub unresolved_effects: Option<String>,
     pub version: u64,
 }
 

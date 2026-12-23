@@ -1,10 +1,44 @@
-# Architecture (Milestones 1-4)
+# Architecture (Milestones 1-5)
 
 This document describes what is implemented now. It will change as later
-milestones land. It starts with the newest layer (M4 placement), then M3
-distributed execution and the M2 control plane; the rest describes the M1
-worker runtime, which is unchanged apart from the small additions listed
-under "Runtime boundary".
+milestones land. It starts with the newest layer (M5 handover), then M4
+placement, M3 distributed execution and the M2 control plane; the rest
+describes the M1 worker runtime, which is unchanged apart from the small
+additions listed under "Runtime boundary".
+
+## Handover (Milestone 5)
+
+```text
+ request ──► waiting_for_target ──► target_reserved ──► retiring_origin ──► origin_safe
+   (one active per pipeline)   (hold on target)     │ (origin frozen)       │
+                                                    └► awaiting_evidence ───┘
+                                                       (recovery mode)
+ origin_safe ──► cutover_committed ──► completed        cancel: only before retiring_origin
+```
+
+- **Coordinator.** `crates/controller/src/handover.rs` runs one loop with
+  bounded concurrency (`handover_concurrency`). Each pass rereads the store
+  and advances each active handover by at most a few steps. No transaction is
+  held across an RPC.
+- **Target.** Chosen by the M4 policy without the origin and maintenance
+  workers. The source quota is not charged again.
+- **Retirement.** The coordinator commits `retiring_origin` (this freezes the
+  origin), then sends `RetireAssignment`. It replays the same command id until
+  the inventory shows the correlated tombstone.
+- **Worker side.** `crates/worker/src/agent.rs` installs the tombstone and
+  requests the stop under the ledger lock. When the run's task ends it checks
+  cleanup, the run's effects report and the runtime's quiescence probe.
+- **Evidence.** A `Retired` tombstone becomes the evidence for planned moves.
+  For recovery the operator posts structured evidence.
+- **Cutover.** One store transaction (see [decisions.md](decisions.md#decisions-m5)).
+  After it, ordinary reconciliation starts the new assignment on the target.
+- **Completion.** Running intent: the target reports `running` for the
+  current generation. Stopped intent: converged with nothing reserved.
+- **Assess.** Only the current assignment's execution counts. A frozen
+  pipeline gets no action and no release.
+- **Drain.** A maintenance flag on the worker row. The scheduler and admission
+  skip the worker, and the coordinator requests a handover per binding.
+
 
 ## Replication-aware placement (Milestone 4)
 

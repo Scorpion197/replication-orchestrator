@@ -94,13 +94,16 @@ pub async fn pass<S: Catalog, W: WorkerApi>(
         let assessment = controller.assess(&record, Some(&state));
         debug!(pipeline_id = %record.id(), worker_id = %slot.id, reason = assessment.reason,
             action = ?assessment.action, release = assessment.release, "assessed");
-        if assessment.release && record.execution_reservation.is_some() {
-            releases.push((record.id().clone(), record.generation));
+        if assessment.release
+            && record.execution_reservation.is_some()
+            && let Some(a) = &record.assignment
+        {
+            releases.push((record.id().clone(), a.assignment_id.clone(), record.generation));
         }
         planned.push((record, assessment.action));
     }
-    for (id, generation) in releases {
-        match controller.store.release_execution(&id, generation).await {
+    for (id, assignment_id, generation) in releases {
+        match controller.store.release_execution(&id, &assignment_id, generation).await {
             Ok(true) => {
                 info!(pipeline_id = %id, worker_id = %slot.id, generation,
                     "execution unit released; binding and source quota retained");
@@ -153,7 +156,8 @@ async fn act<S: Catalog, W: WorkerApi>(
         }
         Action::RecordFailure(marker) => {
             let generation = marker.generation;
-            match controller.store.record_failure(id, &marker).await {
+            let Some(assignment) = &record.assignment else { return };
+            match controller.store.record_failure(id, &assignment.assignment_id, &marker).await {
                 Ok(true) => error!(pipeline_id = %id, worker_id = %slot.id, generation,
                     run_id = %marker.run, failure = %marker.kind, error = %marker.message,
                     "terminal failure recorded; generation blocked until retry or new intent"),
@@ -278,6 +282,7 @@ async fn dispatch<S: Catalog, W: WorkerApi>(
     let command = IntentCommand {
         pipeline_id: id.clone(),
         assignment_id: assignment.assignment_id.clone(),
+        assignment_generation: assignment.generation,
         worker_id: slot.id.clone(),
         incarnation,
         generation,
@@ -301,7 +306,11 @@ async fn dispatch<S: Catalog, W: WorkerApi>(
                 }
                 O::StaleGeneration => info!(pipeline_id = %id, worker_id = %slot.id, %command_id,
                     "worker already knows a newer intent"),
-                O::WrongTarget | O::Conflict | O::CleanupUnconfirmed | O::Invalid => {
+                O::WrongTarget
+                | O::Conflict
+                | O::CleanupUnconfirmed
+                | O::Invalid
+                | O::AssignmentRetired => {
                     controller
                         .health
                         .note(id, Some(format!("{}: {}", result.outcome, result.message)));

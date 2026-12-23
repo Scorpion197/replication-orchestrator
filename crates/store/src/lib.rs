@@ -5,9 +5,12 @@ pub use ro_common::PipelineDefinition;
 use ro_common::PipelineId;
 use serde::{Deserialize, Serialize};
 
+mod handover;
 #[cfg(feature = "mem")]
 pub mod mem;
 mod pg;
+
+pub use handover::*;
 
 pub use pg::{PgStore, StoreSettings};
 
@@ -56,6 +59,8 @@ pub struct FailureMarker {
 pub enum AssignmentOrigin {
     Manual,
     Automatic,
+    /// Created by a handover cutover.
+    Handover,
 }
 
 impl AssignmentOrigin {
@@ -63,16 +68,28 @@ impl AssignmentOrigin {
         match self {
             Self::Manual => "manual",
             Self::Automatic => "automatic",
+            Self::Handover => "handover",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "automatic" => Self::Automatic,
+            "handover" => Self::Handover,
+            _ => Self::Manual,
         }
     }
 }
 
-/// Static binding of a pipeline to one configured worker. Immutable once set.
+/// The current binding of a pipeline to one worker. Changed only by a
+/// handover cutover, which retires it and creates a new one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assignment {
     pub worker_id: String,
-    /// Correlates commands with this binding; not a fencing token.
+    /// Correlates commands with this binding; never reused. Not a fencing token.
     pub assignment_id: String,
+    /// Placement revision: 1 for the first binding, +1 per cutover.
+    pub generation: u64,
     pub assigned_at: DateTime<Utc>,
     pub origin: AssignmentOrigin,
 }
@@ -138,6 +155,11 @@ pub struct PipelineRecord {
     /// Decision metadata of an automatic placement.
     pub placement: Option<serde_json::Value>,
     pub queue: Option<QueuePosition>,
+    /// Active handover, if any: its target hold counts against the target.
+    pub handover: Option<ActiveHandover>,
+    /// Set by a handover from the moment retirement may have been sent (or
+    /// the origin was frozen for recovery): no dispatch or admission at all.
+    pub dispatch_frozen_by: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -151,6 +173,10 @@ pub struct WorkerRecord {
     pub previous_incarnation: Option<String>,
     pub recovery_reason: Option<String>,
     pub recovered_at: Option<DateTime<Utc>>,
+    /// Controller-side maintenance (drain): no new placement or admission.
+    pub maintenance: bool,
+    pub maintenance_since: Option<DateTime<Utc>>,
+    pub maintenance_reason: Option<String>,
 }
 
 /// Budgets as configured, synchronized into the store at controller startup.
@@ -196,6 +222,8 @@ pub enum AllocationRejection {
         budget: u32,
         required: u32,
     },
+    /// The worker is under controller-side maintenance (draining).
+    Maintenance,
 }
 
 impl fmt::Display for AllocationRejection {
@@ -203,6 +231,7 @@ impl fmt::Display for AllocationRejection {
         match self {
             Self::Stale { message } | Self::NotConfigured { message } => f.write_str(message),
             Self::NotAuthorized => f.write_str("the target incarnation is not authorized"),
+            Self::Maintenance => f.write_str("the worker is under maintenance (draining)"),
             Self::NoWorkerCapacity { reserved, limit } => {
                 write!(f, "worker has {reserved} of {limit} execution units reserved")
             }
@@ -373,6 +402,10 @@ pub enum StoreError {
     RecoveryRejected(RecoveryRejection),
     #[error("resource declaration rejected: {0}")]
     ResourcesRejected(String),
+    #[error("handover {0} not found")]
+    HandoverNotFound(String),
+    #[error("handover rejected: {0}")]
+    HandoverRejected(HandoverRejection),
     #[error("orchestration store unavailable: {0}")]
     Unavailable(String),
     #[error("orchestration store error: {0}")]
@@ -413,10 +446,12 @@ pub trait Catalog: Clone + Send + Sync + fmt::Debug + 'static {
     ) -> impl Future<Output = Result<PipelineRecord, StoreError>> + Send;
 
     /// Conditional on the marker's generation still being the current Running
-    /// intent. Returns whether the marker is durable for that generation.
+    /// intent of the same assignment. Returns whether the marker is durable
+    /// for that generation.
     fn record_failure(
         &self,
         id: &PipelineId,
+        assignment_id: &str,
         marker: &FailureMarker,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
@@ -489,13 +524,81 @@ pub trait Catalog: Clone + Send + Sync + fmt::Debug + 'static {
         admission: &Admission,
     ) -> impl Future<Output = Result<AdmitOutcome, StoreError>> + Send;
 
-    /// Releases the execution unit if `generation` is still current and either
-    /// desired stopped or durably blocked at it. Returns whether it released.
+    /// Releases the execution unit if `generation` is still current under the
+    /// same assignment, no handover froze it, and it is desired stopped or
+    /// durably blocked. Returns whether it released.
     fn release_execution(
         &self,
         id: &PipelineId,
+        assignment_id: &str,
         generation: u64,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Commits a handover request, or returns the one with the same request
+    /// id (`false`). At most one active handover per pipeline.
+    fn request_handover(
+        &self,
+        request: &HandoverRequest,
+    ) -> impl Future<Output = Result<(HandoverRecord, bool), StoreError>> + Send;
+
+    fn handover(&self, id: &str)
+    -> impl Future<Output = Result<HandoverRecord, StoreError>> + Send;
+
+    /// Newest first.
+    fn handovers(
+        &self,
+        active_only: bool,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<HandoverRecord>, StoreError>> + Send;
+
+    fn handover_events(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Vec<HandoverEvent>, StoreError>> + Send;
+
+    /// Reserves one non-executing unit on the target. Locks the target's
+    /// budget row, then the pipeline, then the handover.
+    fn reserve_target(
+        &self,
+        reservation: &TargetReservation,
+    ) -> impl Future<Output = Result<HandoverRecord, StoreError>> + Send;
+
+    /// Phase transitions that change no assignment (see [`Advance`]).
+    fn advance_handover(
+        &self,
+        id: &str,
+        revision: Option<u64>,
+        step: &Advance,
+    ) -> impl Future<Output = Result<HandoverRecord, StoreError>> + Send;
+
+    /// Retires the origin assignment and creates the next one on the target,
+    /// converting the hold into the execution unit, in one transaction.
+    fn cutover(
+        &self,
+        cutover: &Cutover,
+    ) -> impl Future<Output = Result<HandoverRecord, StoreError>> + Send;
+
+    /// Records the latest reason a handover cannot advance; no-op if unchanged.
+    fn set_handover_blocker(
+        &self,
+        id: &str,
+        blocker: Option<(&str, &str)>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Retired assignments of a pipeline, oldest first.
+    fn assignment_history(
+        &self,
+        id: &PipelineId,
+    ) -> impl Future<Output = Result<Vec<HistoricalAssignment>, StoreError>> + Send;
+
+    /// Turns controller-side maintenance on or off. Returns the record and
+    /// whether it changed.
+    fn set_maintenance(
+        &self,
+        worker_id: &str,
+        on: bool,
+        reason: &str,
+    ) -> impl Future<Output = Result<(WorkerRecord, bool), StoreError>> + Send;
 
     fn ping(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
 }

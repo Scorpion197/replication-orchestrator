@@ -88,6 +88,20 @@ impl<A: WorkerApi> WorkerService for Service<A> {
         let result = self.api.apply(command).await.map_err(status)?;
         Ok(Response::new(convert::result_to_pb(&result)))
     }
+
+    async fn retire_assignment(
+        &self,
+        request: Request<pb::RetireAssignmentRequest>,
+    ) -> Result<Response<pb::RetireAssignmentResponse>, Status> {
+        let message = request.into_inner();
+        check_version(message.protocol_version)?;
+        let command = convert::retire_from_pb(message).map_err(|reason| {
+            warn!(%reason, "malformed RetireAssignment rejected");
+            Status::invalid_argument(format!("malformed retirement: {reason}"))
+        })?;
+        let result = self.api.retire(command).await.map_err(status)?;
+        Ok(Response::new(convert::retire_result_to_pb(&result)))
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +137,8 @@ mod tests {
                 draining: false,
                 started_at: SystemTime::now(),
                 profiles: Default::default(),
+                features: Default::default(),
+                max_retired_assignments: 0,
             })
         }
         async fn inventory(&self) -> Result<Inventory, CallError> {
@@ -137,6 +153,16 @@ mod tests {
                 incarnation: c.incarnation,
                 command_id: c.command_id,
                 execution: None,
+            })
+        }
+        async fn retire(&self, c: crate::RetireCommand) -> Result<crate::RetireResult, CallError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::RetireResult {
+                outcome: crate::RetireOutcome::Recognized,
+                message: String::new(),
+                worker_id: c.worker_id,
+                incarnation: c.incarnation,
+                retirement: None,
             })
         }
     }
@@ -163,6 +189,7 @@ mod tests {
                 destination_namespace: "ns".into(),
                 options: RuntimeOptions { batch_max_fill_ms: Some(5), ..Default::default() },
             },
+            assignment_generation: 1,
         }
     }
 

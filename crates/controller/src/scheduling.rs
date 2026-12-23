@@ -274,11 +274,17 @@ fn active_executions(state: &WorkerState) -> BTreeSet<String> {
         .collect()
 }
 
-/// Pipelines holding an execution unit on `worker` for `incarnation`.
+/// Pipelines holding an execution unit or a handover target hold on `worker`.
 fn reserved_on(records: &[PipelineRecord], worker: &str) -> BTreeSet<String> {
     records
         .iter()
-        .filter(|r| r.execution_reservation.as_ref().is_some_and(|e| e.worker_id == worker))
+        .filter(|r| {
+            r.execution_reservation.as_ref().is_some_and(|e| e.worker_id == worker)
+                || r.handover
+                    .as_ref()
+                    .and_then(|h| h.hold.as_ref())
+                    .is_some_and(|h| h.worker_id == worker)
+        })
         .map(|r| r.id().to_string())
         .collect()
 }
@@ -484,6 +490,7 @@ pub fn rejection_wait(scope: &'static str, r: &AllocationRejection, generation: 
         AllocationRejection::NotConfigured { .. } => "invalid_resource_declaration",
         AllocationRejection::NoWorkerCapacity { .. } => "waiting_for_capacity",
         AllocationRejection::NoSourceQuota { .. } => "waiting_for_source_budget",
+        AllocationRejection::Maintenance => "worker_maintenance",
     };
     let mut wait = Wait::new(scope, code, r.to_string(), generation);
     if let AllocationRejection::NoSourceQuota { source_cluster_id, reserved, budget, required } = r
@@ -566,9 +573,16 @@ pub async fn pass<S: Catalog, W: WorkerApi>(
     let stale_after = c.settings.stale_after();
     let states: BTreeMap<String, WorkerState> =
         c.fleet.slots().map(|s| (s.id.clone(), s.state())).collect();
+    let maintenance = c.maintenance_set().await?;
     let mut workers: Vec<WorkerSnapshot> = states
         .iter()
-        .map(|(id, st)| worker_account(&c.placement, id, st, &records, stale_after).snapshot)
+        .map(|(id, st)| {
+            let mut snapshot = worker_account(&c.placement, id, st, &records, stale_after).snapshot;
+            if maintenance.contains(id) && snapshot.blocker.is_none() {
+                snapshot.blocker = Some(WorkerBlocker::Draining);
+            }
+            snapshot
+        })
         .collect();
     let mut sources = source_snapshots(&c.placement, &records);
     let queue = placement_queue(&records);

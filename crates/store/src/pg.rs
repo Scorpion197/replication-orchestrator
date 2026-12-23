@@ -10,11 +10,13 @@ use sqlx::{
 use tracing::warn;
 
 use crate::{
-    Admission, AdmitOutcome, AllocationRejection, AssignRejection, Assignment, AssignmentOrigin,
-    Budgets, Catalog, Created, DesiredState, Dispatch, ExecutionReservation, FailureMarker,
+    ActiveHandover, Admission, AdmitOutcome, Advance, AllocationRejection, AssignRejection,
+    Assignment, AssignmentOrigin, Budgets, Catalog, Created, Cutover, DesiredState, Dispatch,
+    ExecutionReservation, FailureMarker, HandoverEvent, HandoverMode, HandoverOrigin,
+    HandoverPhase, HandoverRecord, HandoverRejection, HandoverRequest, HistoricalAssignment,
     IdentityConflict, IntentChange, PipelineDefinition, PipelineRecord, PlaceOutcome, Placement,
     QueuePosition, Recovery, RecoveryRejection, Resources, RetryRejection, SourceReservation,
-    StoreError, WorkerRecord,
+    StoreError, TargetHold, TargetReservation, WorkerRecord, handover,
 };
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -73,7 +75,9 @@ const COLUMNS: &str = "p.id, p.etl_pipeline_id, p.publication, p.source_profile,
     p.failure_run, p.failure_kind, p.failure_message, p.failure_cleanup, p.failure_at, \
     p.worker_id, p.assignment_id, p.assigned_at, p.created_at, p.updated_at, \
     p.source_cluster_id, p.slot_demand, p.slot_demand_basis, p.assignment_origin, p.placement, \
-    p.queue_seq, p.queued_at, \
+    p.queue_seq, p.queued_at, p.assignment_generation, p.dispatch_frozen_by, \
+    h.id AS h_id, h.phase AS h_phase, th.worker_id AS th_worker, th.incarnation AS th_incarnation, \
+    th.reserved_at AS th_at, \
     d.worker_id AS d_worker_id, d.incarnation AS d_incarnation, d.generation AS d_generation, \
     d.intent AS d_intent, d.command_id AS d_command_id, d.dispatched_at AS d_dispatched_at, \
     sr.source_cluster_id AS sr_cluster, sr.slot_demand AS sr_demand, sr.reserved_at AS sr_at, \
@@ -83,10 +87,15 @@ const COLUMNS: &str = "p.id, p.etl_pipeline_id, p.publication, p.source_profile,
 /// `p` is either the table or a data-modifying CTE returning its rows.
 const JOIN: &str = "LEFT JOIN dispatches d ON d.pipeline_id = p.id \
     LEFT JOIN source_reservations sr ON sr.pipeline_id = p.id \
-    LEFT JOIN execution_reservations er ON er.pipeline_id = p.id";
+    LEFT JOIN execution_reservations er ON er.pipeline_id = p.id \
+    LEFT JOIN handovers h ON h.pipeline_id = p.id AND h.phase NOT IN ('completed', 'cancelled') \
+    LEFT JOIN target_holds th ON th.handover_id = h.id";
 
 const WORKER_COLUMNS: &str = "id, authorized_incarnation, authorized_at, previous_incarnation, \
-    recovery_reason, recovered_at";
+    recovery_reason, recovered_at, maintenance, maintenance_since, maintenance_reason";
+
+const HANDOVER_COLUMNS: &str = "h.*, th.worker_id AS th_worker, th.incarnation AS th_incarnation, \
+    th.reserved_at AS th_at";
 
 impl PgStore {
     /// Connections are opened on demand, so an unavailable store does not
@@ -219,8 +228,9 @@ async fn fetch_in(tx: &mut Tx<'_>, id: &str) -> Result<Option<PgRow>, sqlx::Erro
 
 async fn lock_pipeline(tx: &mut Tx<'_>, id: &str) -> Result<Option<PgRow>, sqlx::Error> {
     sqlx::query(
-        "SELECT worker_id, assignment_id, desired_state, generation, failure_generation, \
-         source_cluster_id, slot_demand FROM pipelines WHERE id = $1 FOR UPDATE",
+        "SELECT worker_id, assignment_id, assignment_generation, assignment_origin, assigned_at, \
+         desired_state, generation, failure_generation, source_cluster_id, slot_demand, \
+         dispatch_frozen_by FROM pipelines WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
@@ -253,12 +263,24 @@ async fn worker_budget(tx: &mut Tx<'_>, worker: &str) -> Result<Option<(i32, i64
     .fetch_optional(&mut **tx)
     .await?;
     let Some(limit) = limit else { return Ok(None) };
-    let reserved: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM execution_reservations WHERE worker_id = $1")
-            .bind(worker)
-            .fetch_one(&mut **tx)
-            .await?;
+    // Target holds count like executions: each protects one future run.
+    let reserved: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM execution_reservations WHERE worker_id = $1) \
+         + (SELECT count(*) FROM target_holds WHERE worker_id = $1)",
+    )
+    .bind(worker)
+    .fetch_one(&mut **tx)
+    .await?;
     Ok(Some((limit, reserved)))
+}
+
+/// `true` if the worker is under controller-side maintenance.
+async fn in_maintenance(tx: &mut Tx<'_>, worker: &str) -> Result<bool, sqlx::Error> {
+    let on: Option<bool> = sqlx::query_scalar("SELECT maintenance FROM workers WHERE id = $1")
+        .bind(worker)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(on.unwrap_or(false))
 }
 
 fn clamp(v: i64) -> u32 {
@@ -338,11 +360,12 @@ fn decode(row: &PgRow) -> Result<PipelineRecord, StoreError> {
             Some(worker_id) => Some(Assignment {
                 worker_id,
                 assignment_id: text("assignment_id")?,
+                generation: generation(
+                    row.try_get("assignment_generation")
+                        .map_err(|_| corrupt("assignment_generation"))?,
+                )?,
                 assigned_at: row.try_get("assigned_at").map_err(|_| corrupt("assigned_at"))?,
-                origin: match text("assignment_origin")?.as_str() {
-                    "automatic" => AssignmentOrigin::Automatic,
-                    _ => AssignmentOrigin::Manual,
-                },
+                origin: AssignmentOrigin::parse(&text("assignment_origin")?),
             }),
         };
     let opt_text = |name: &str| row.try_get::<Option<String>, _>(name).map_err(|_| corrupt(name));
@@ -426,6 +449,22 @@ fn decode(row: &PgRow) -> Result<PipelineRecord, StoreError> {
         execution_reservation,
         placement: placement.map(|Json(v)| v),
         queue,
+        handover: match opt_text("h_id")? {
+            None => None,
+            Some(id) => Some(ActiveHandover {
+                id,
+                phase: HandoverPhase::parse(&text("h_phase")?).ok_or(corrupt("h_phase"))?,
+                hold: match opt_text("th_worker")? {
+                    None => None,
+                    Some(worker_id) => Some(TargetHold {
+                        worker_id,
+                        incarnation: text("th_incarnation")?,
+                        reserved_at: row.try_get("th_at").map_err(|_| corrupt("th_at"))?,
+                    }),
+                },
+            }),
+        },
+        dispatch_frozen_by: opt_text("dispatch_frozen_by")?,
         created_at: row.try_get("created_at").map_err(|_| corrupt("created_at"))?,
         updated_at: row.try_get("updated_at").map_err(|_| corrupt("updated_at"))?,
     })
@@ -538,6 +577,7 @@ impl Catalog for PgStore {
     async fn record_failure(
         &self,
         id: &PipelineId,
+        assignment_id: &str,
         marker: &FailureMarker,
     ) -> Result<bool, StoreError> {
         let generation = i64::try_from(marker.generation).map_err(|_| corrupt("generation"))?;
@@ -545,7 +585,7 @@ impl Catalog for PgStore {
             "UPDATE pipelines SET failure_generation = $2, failure_run = $3, failure_kind = $4, \
              failure_message = $5, failure_cleanup = $6, failure_at = $7 \
              WHERE id = $1 AND generation = $2 AND desired_state = 'running' \
-             AND failure_generation IS DISTINCT FROM $2",
+             AND failure_generation IS DISTINCT FROM $2 AND assignment_id = $8",
         )
         .bind(id.as_str())
         .bind(generation)
@@ -554,12 +594,15 @@ impl Catalog for PgStore {
         .bind(&marker.message)
         .bind(if marker.cleanup_confirmed { "confirmed" } else { "unconfirmed" })
         .bind(marker.at)
+        .bind(assignment_id)
         .execute(&self.pool);
         if self.bounded(update).await?.rows_affected() == 1 {
             return Ok(true);
         }
         let current = self.get(id).await?;
-        Ok(current.is_blocked() && current.generation == marker.generation)
+        Ok(current.is_blocked()
+            && current.generation == marker.generation
+            && current.assignment.is_some_and(|a| a.assignment_id == assignment_id))
     }
 
     async fn assign(
@@ -595,9 +638,14 @@ impl Catalog for PgStore {
             if let Err(r) = source_fits(&cluster, budget, demand) {
                 return Ok(Err(Some(AssignRejection::Allocation(r))));
             }
+            if in_maintenance(&mut tx, worker_id).await? {
+                return Ok(Err(Some(AssignRejection::Allocation(
+                    AllocationRejection::Maintenance,
+                ))));
+            }
             sqlx::query(
                 "UPDATE pipelines SET worker_id = $2, assignment_id = $3, assigned_at = now(), \
-                 assignment_origin = 'manual' WHERE id = $1",
+                 assignment_origin = 'manual', assignment_generation = 1 WHERE id = $1",
             )
             .bind(id.as_str())
             .bind(worker_id)
@@ -638,9 +686,11 @@ impl Catalog for PgStore {
              FROM pipelines p JOIN workers w ON w.id = p.worker_id \
              WHERE p.id = $1 AND p.assignment_id = $2 AND p.worker_id = $3 \
              AND w.authorized_incarnation = $4 AND p.generation = $5 AND p.desired_state = $7 \
+             AND p.dispatch_frozen_by IS NULL \
              AND ($7 = 'stopped' OR EXISTS (SELECT 1 FROM execution_reservations er \
                   WHERE er.pipeline_id = p.id AND er.worker_id = p.worker_id \
                   AND er.incarnation = w.authorized_incarnation)) \
+             FOR SHARE OF p \
              ON CONFLICT (pipeline_id) DO UPDATE SET worker_id = EXCLUDED.worker_id, \
              incarnation = EXCLUDED.incarnation, generation = EXCLUDED.generation, \
              intent = EXCLUDED.intent, command_id = EXCLUDED.command_id, dispatched_at = now() \
@@ -711,6 +761,12 @@ impl Catalog for PgStore {
                 .bind(&r.replacement_incarnation)
                 .execute(&mut *tx)
                 .await?;
+                // Holds are revalidated by the same explicit recovery.
+                sqlx::query("UPDATE target_holds SET incarnation = $2 WHERE worker_id = $1")
+                    .bind(&r.worker_id)
+                    .bind(&r.replacement_incarnation)
+                    .execute(&mut *tx)
+                    .await?;
             }
             tx.commit().await?;
             Ok(row)
@@ -878,6 +934,9 @@ impl Catalog for PgStore {
             if authorized.as_deref() != Some(p.incarnation.as_str()) {
                 return Ok(Err(AllocationRejection::NotAuthorized));
             }
+            if in_maintenance(&mut tx, &p.worker_id).await? {
+                return Ok(Err(AllocationRejection::Maintenance));
+            }
             if let Err(r) = source_fits(&cluster, source, demand) {
                 return Ok(Err(r));
             }
@@ -886,7 +945,8 @@ impl Catalog for PgStore {
             }
             sqlx::query(
                 "UPDATE pipelines SET worker_id = $2, assignment_id = $3, assigned_at = now(), \
-                 assignment_origin = 'automatic', placement = $4 WHERE id = $1",
+                 assignment_origin = 'automatic', placement = $4, assignment_generation = 1 \
+                 WHERE id = $1",
             )
             .bind(id)
             .bind(&p.worker_id)
@@ -948,6 +1008,12 @@ impl Catalog for PgStore {
             {
                 return Ok(AdmitOutcome::Rejected(stale("intent changed or blocked")));
             }
+            let frozen: Option<String> = row.try_get("dispatch_frozen_by")?;
+            if let Some(handover) = frozen {
+                return Ok(AdmitOutcome::Rejected(stale(&format!(
+                    "handover {handover} froze this assignment"
+                ))));
+            }
             let held: Option<String> = sqlx::query_scalar(
                 "SELECT source_cluster_id FROM source_reservations WHERE pipeline_id = $1",
             )
@@ -967,6 +1033,9 @@ impl Catalog for PgStore {
                     .await?;
             if authorized.as_deref() != Some(a.incarnation.as_str()) {
                 return Ok(AdmitOutcome::Rejected(AllocationRejection::NotAuthorized));
+            }
+            if in_maintenance(&mut tx, &a.worker_id).await? {
+                return Ok(AdmitOutcome::Rejected(AllocationRejection::Maintenance));
             }
             let retained = sqlx::query(
                 "UPDATE execution_reservations SET generation = $2 \
@@ -1005,22 +1074,688 @@ impl Catalog for PgStore {
     async fn release_execution(
         &self,
         id: &PipelineId,
+        assignment_id: &str,
         generation: u64,
     ) -> Result<bool, StoreError> {
         let delete = sqlx::query(
             "DELETE FROM execution_reservations e USING pipelines p \
              WHERE e.pipeline_id = p.id AND p.id = $1 AND p.generation = $2 \
+             AND p.assignment_id = $3 AND p.dispatch_frozen_by IS NULL \
              AND (p.desired_state = 'stopped' OR p.failure_generation = $2)",
         )
         .bind(id.as_str())
         .bind(sql_generation(generation))
+        .bind(assignment_id)
         .execute(&self.pool);
         Ok(self.bounded(delete).await?.rows_affected() == 1)
+    }
+
+    async fn request_handover(
+        &self,
+        r: &HandoverRequest,
+    ) -> Result<(HandoverRecord, bool), StoreError> {
+        let id = r.pipeline_id.as_str();
+        let work = async {
+            let mut tx = self.pool.begin().await?;
+            let Some(row) = lock_pipeline(&mut tx, id).await? else {
+                return Ok(Err(None));
+            };
+            if let Some(existing) = handover_by_request(&mut tx, &r.request_id).await? {
+                let replay = existing.request == r.request && existing.pipeline_id == r.pipeline_id;
+                return Ok(if replay {
+                    Ok((existing, false))
+                } else {
+                    Err(Some(HandoverRejection::RequestConflict { handover_id: existing.id }))
+                });
+            }
+            let worker: Option<String> = row.try_get("worker_id")?;
+            let assignment: Option<String> = row.try_get("assignment_id")?;
+            let agen: Option<i64> = row.try_get("assignment_generation")?;
+            let desired: String = row.try_get("desired_state")?;
+            let current_gen: i64 = row.try_get("generation")?;
+            let failed: Option<i64> = row.try_get("failure_generation")?;
+            let (Some(worker), Some(assignment), Some(agen)) = (worker, assignment, agen) else {
+                return Ok(Err(Some(HandoverRejection::NotBound)));
+            };
+            if assignment != r.expected_assignment_id
+                || agen != sql_generation(r.expected_assignment_generation)
+            {
+                return Ok(Err(Some(HandoverRejection::Stale {
+                    message: format!(
+                        "the current assignment is {assignment} (generation {agen}); \
+                         the request expected {} (generation {})",
+                        r.expected_assignment_id, r.expected_assignment_generation
+                    ),
+                })));
+            }
+            let active: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM handovers WHERE pipeline_id = $1 \
+                 AND phase NOT IN ('completed', 'cancelled')",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(handover_id) = active {
+                return Ok(Err(Some(HandoverRejection::ActiveHandover { handover_id })));
+            }
+            if desired == "running" && failed == Some(current_gen) {
+                return Ok(Err(Some(HandoverRejection::TerminalFailure)));
+            }
+            let incarnation: Option<String> =
+                sqlx::query_scalar("SELECT authorized_incarnation FROM workers WHERE id = $1")
+                    .bind(&worker)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(incarnation) = incarnation else {
+                return Ok(Err(Some(HandoverRejection::Stale {
+                    message: format!("origin worker {worker} was never authorized"),
+                })));
+            };
+            sqlx::query(
+                "INSERT INTO handovers (id, pipeline_id, request_id, request, mode, phase, reason, \
+                 origin_worker_id, origin_assignment_id, origin_assignment_generation, \
+                 origin_incarnation, requested_target) \
+                 VALUES ($1, $2, $3, $4, $5, 'waiting_for_target', $6, $7, $8, $9, $10, $11)",
+            )
+            .bind(&r.handover_id)
+            .bind(id)
+            .bind(&r.request_id)
+            .bind(Json(&r.request))
+            .bind(r.mode.as_str())
+            .bind(&r.reason)
+            .bind(&worker)
+            .bind(&assignment)
+            .bind(agen)
+            .bind(&incarnation)
+            .bind(&r.target)
+            .execute(&mut *tx)
+            .await?;
+            event(&mut tx, &r.handover_id, HandoverPhase::WaitingForTarget, "handover requested")
+                .await?;
+            let created = fetch_handover(&mut tx, &r.handover_id).await?;
+            tx.commit().await?;
+            Ok(Ok((created.ok_or_else(|| sqlx::Error::RowNotFound)?, true)))
+        };
+        match self.bounded(work).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(None)) => Err(StoreError::NotFound(r.pipeline_id.clone())),
+            Ok(Err(Some(rejection))) => Err(StoreError::HandoverRejected(rejection)),
+            // Lost a race on the one-active index or the request id.
+            Err(StoreError::Conflict(_)) => {
+                let existing = self.handovers(true, 1000).await?;
+                match existing.into_iter().find(|h| h.pipeline_id == r.pipeline_id) {
+                    Some(h) if h.request_id == r.request_id && h.request == r.request => {
+                        Ok((h, false))
+                    }
+                    Some(h) => {
+                        Err(StoreError::HandoverRejected(HandoverRejection::ActiveHandover {
+                            handover_id: h.id,
+                        }))
+                    }
+                    None => Err(StoreError::HandoverRejected(HandoverRejection::Stale {
+                        message: "a concurrent request won; read the handover list".into(),
+                    })),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn handover(&self, id: &str) -> Result<HandoverRecord, StoreError> {
+        let sql = format!(
+            "SELECT {HANDOVER_COLUMNS} FROM handovers h \
+             LEFT JOIN target_holds th ON th.handover_id = h.id WHERE h.id = $1"
+        );
+        let row = self
+            .bounded(sqlx::query(sqlx::AssertSqlSafe(sql)).bind(id).fetch_optional(&self.pool))
+            .await?;
+        match row {
+            Some(row) => decode_handover(&row),
+            None => Err(StoreError::HandoverNotFound(id.to_owned())),
+        }
+    }
+
+    async fn handovers(
+        &self,
+        active_only: bool,
+        limit: usize,
+    ) -> Result<Vec<HandoverRecord>, StoreError> {
+        let sql = format!(
+            "SELECT {HANDOVER_COLUMNS} FROM handovers h \
+             LEFT JOIN target_holds th ON th.handover_id = h.id \
+             WHERE NOT $1 OR h.phase NOT IN ('completed', 'cancelled') \
+             ORDER BY h.created_at DESC, h.id LIMIT $2"
+        );
+        let rows = self
+            .bounded(
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(active_only)
+                    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+                    .fetch_all(&self.pool),
+            )
+            .await?;
+        rows.iter().map(decode_handover).collect()
+    }
+
+    async fn handover_events(&self, id: &str) -> Result<Vec<HandoverEvent>, StoreError> {
+        let rows = self
+            .bounded(
+                sqlx::query(
+                    "SELECT at, phase, message FROM handover_events WHERE handover_id = $1 \
+                     ORDER BY id",
+                )
+                .bind(id)
+                .fetch_all(&self.pool),
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(HandoverEvent {
+                    at: row.try_get("at").map_err(|_| corrupt("at"))?,
+                    phase: HandoverPhase::parse(
+                        &row.try_get::<String, _>("phase").map_err(|_| corrupt("phase"))?,
+                    )
+                    .ok_or(corrupt("phase"))?,
+                    message: row.try_get("message").map_err(|_| corrupt("message"))?,
+                })
+            })
+            .collect()
+    }
+
+    async fn reserve_target(&self, t: &TargetReservation) -> Result<HandoverRecord, StoreError> {
+        let work = async {
+            let mut tx = self.pool.begin().await?;
+            let pipeline: Option<String> =
+                sqlx::query_scalar("SELECT pipeline_id FROM handovers WHERE id = $1")
+                    .bind(&t.handover_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(pipeline) = pipeline else { return Ok(Err(None)) };
+            // Lock order: worker budget, pipeline, handover.
+            let budget = worker_budget(&mut tx, &t.worker_id).await?;
+            let row = lock_pipeline(&mut tx, &pipeline).await?;
+            let Some(h) = lock_handover(&mut tx, &t.handover_id).await? else {
+                return Ok(Err(None));
+            };
+            let reject = |r: HandoverRejection| Ok(Err(Some(r)));
+            if h.phase != HandoverPhase::WaitingForTarget {
+                return reject(HandoverRejection::Phase {
+                    phase: h.phase,
+                    message: "a target is reserved only while waiting for one".into(),
+                });
+            }
+            if h.revision != t.revision {
+                return reject(HandoverRejection::Stale {
+                    message: "handover revision is stale".into(),
+                });
+            }
+            let current: Option<String> = match &row {
+                Some(row) => row.try_get("assignment_id")?,
+                None => None,
+            };
+            if current.as_deref() != Some(h.origin.assignment_id.as_str()) {
+                return reject(HandoverRejection::Stale {
+                    message: "the origin assignment changed".into(),
+                });
+            }
+            if t.worker_id == h.origin.worker_id {
+                return reject(HandoverRejection::Stale {
+                    message: "the target must differ from the origin worker".into(),
+                });
+            }
+            let authorized: Option<String> =
+                sqlx::query_scalar("SELECT authorized_incarnation FROM workers WHERE id = $1")
+                    .bind(&t.worker_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if authorized.as_deref() != Some(t.incarnation.as_str()) {
+                return reject(HandoverRejection::Allocation(AllocationRejection::NotAuthorized));
+            }
+            if in_maintenance(&mut tx, &t.worker_id).await? {
+                return reject(HandoverRejection::Allocation(AllocationRejection::Maintenance));
+            }
+            if let Err(r) = worker_fits(&t.worker_id, budget, t.reported_limit) {
+                return reject(HandoverRejection::Allocation(r));
+            }
+            sqlx::query(
+                "INSERT INTO target_holds (handover_id, pipeline_id, worker_id, incarnation) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(&t.handover_id)
+            .bind(&pipeline)
+            .bind(&t.worker_id)
+            .bind(&t.incarnation)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE handovers SET phase = 'target_reserved', revision = revision + 1, \
+                 target_worker_id = $2, target_incarnation = $3, blocker = NULL, \
+                 blocker_message = NULL, updated_at = now() WHERE id = $1",
+            )
+            .bind(&t.handover_id)
+            .bind(&t.worker_id)
+            .bind(&t.incarnation)
+            .execute(&mut *tx)
+            .await?;
+            let message = format!("target hold reserved on {}/{}", t.worker_id, t.incarnation);
+            event(&mut tx, &t.handover_id, HandoverPhase::TargetReserved, &message).await?;
+            let updated = fetch_handover(&mut tx, &t.handover_id).await?;
+            tx.commit().await?;
+            Ok(Ok(updated.ok_or(sqlx::Error::RowNotFound)?))
+        };
+        handover_result(self.bounded(work).await?, &t.handover_id)
+    }
+
+    async fn advance_handover(
+        &self,
+        id: &str,
+        revision: Option<u64>,
+        step: &Advance,
+    ) -> Result<HandoverRecord, StoreError> {
+        let work = async {
+            let mut tx = self.pool.begin().await?;
+            let pipeline: Option<String> =
+                sqlx::query_scalar("SELECT pipeline_id FROM handovers WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(pipeline) = pipeline else { return Ok(Err(None)) };
+            let row = lock_pipeline(&mut tx, &pipeline).await?;
+            let Some(h) = lock_handover(&mut tx, id).await? else { return Ok(Err(None)) };
+            let current_assignment: Option<String> = match &row {
+                Some(row) => row.try_get("assignment_id")?,
+                None => None,
+            };
+            let origin_authorized: Option<String> =
+                sqlx::query_scalar("SELECT authorized_incarnation FROM workers WHERE id = $1")
+                    .bind(&h.origin.worker_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let ctx = handover::Context { current_assignment, origin_authorized };
+            let next = match handover::advance(&h, revision, step, &ctx, chrono::Utc::now()) {
+                Ok(Some(next)) => next,
+                Ok(None) => return Ok(Ok(h)),
+                Err(rejection) => return Ok(Err(Some(rejection))),
+            };
+            write_handover(&mut tx, &next).await?;
+            match step {
+                Advance::BeginRetirement { .. } | Advance::FreezeOrigin => {
+                    sqlx::query("UPDATE pipelines SET dispatch_frozen_by = $2 WHERE id = $1")
+                        .bind(&pipeline)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                Advance::Cancel => {
+                    sqlx::query("DELETE FROM target_holds WHERE handover_id = $1")
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                Advance::AcceptEvidence { .. } | Advance::Complete => {}
+            }
+            event(&mut tx, id, next.phase, handover::event_message(step)).await?;
+            let updated = fetch_handover(&mut tx, id).await?;
+            tx.commit().await?;
+            Ok(Ok(updated.ok_or(sqlx::Error::RowNotFound)?))
+        };
+        handover_result(self.bounded(work).await?, id)
+    }
+
+    async fn cutover(&self, c: &Cutover) -> Result<HandoverRecord, StoreError> {
+        let work = async {
+            let mut tx = self.pool.begin().await?;
+            let found: Option<(String, Option<String>)> =
+                sqlx::query_as("SELECT pipeline_id, target_worker_id FROM handovers WHERE id = $1")
+                    .bind(&c.handover_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some((pipeline, Some(target))) = found else { return Ok(Err(None)) };
+            // Lock order: worker budget, pipeline, handover.
+            worker_budget(&mut tx, &target).await?;
+            let Some(row) = lock_pipeline(&mut tx, &pipeline).await? else {
+                return Ok(Err(None));
+            };
+            let Some(h) = lock_handover(&mut tx, &c.handover_id).await? else {
+                return Ok(Err(None));
+            };
+            let reject = |r: HandoverRejection| Ok(Err(Some(r)));
+            if h.phase != HandoverPhase::OriginSafe {
+                return reject(HandoverRejection::Phase {
+                    phase: h.phase,
+                    message: "cutover requires accepted origin evidence".into(),
+                });
+            }
+            if h.revision != c.revision {
+                return reject(HandoverRejection::Stale {
+                    message: "handover revision is stale".into(),
+                });
+            }
+            let assignment: Option<String> = row.try_get("assignment_id")?;
+            let agen: Option<i64> = row.try_get("assignment_generation")?;
+            if assignment.as_deref() != Some(h.origin.assignment_id.as_str())
+                || agen != Some(sql_generation(h.origin.assignment_generation))
+            {
+                return reject(HandoverRejection::Stale {
+                    message: "the origin assignment changed".into(),
+                });
+            }
+            let hold = h.hold.clone().filter(|hold| hold.worker_id == target);
+            let authorized: Option<String> =
+                sqlx::query_scalar("SELECT authorized_incarnation FROM workers WHERE id = $1")
+                    .bind(&target)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let valid = hold.as_ref().is_some_and(|hold| {
+                hold.incarnation == c.target_incarnation
+                    && authorized.as_deref() == Some(c.target_incarnation.as_str())
+            });
+            if !valid {
+                return reject(HandoverRejection::Allocation(AllocationRejection::NotAuthorized));
+            }
+            if in_maintenance(&mut tx, &target).await? {
+                return reject(HandoverRejection::Allocation(AllocationRejection::Maintenance));
+            }
+            let origin: String = row.try_get("assignment_origin")?;
+            let assigned_at: chrono::DateTime<chrono::Utc> = row.try_get("assigned_at")?;
+            sqlx::query(
+                "INSERT INTO assignment_history (assignment_id, pipeline_id, assignment_generation, \
+                 worker_id, origin, assigned_at, handover_id) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(&h.origin.assignment_id)
+            .bind(&pipeline)
+            .bind(agen)
+            .bind(&h.origin.worker_id)
+            .bind(&origin)
+            .bind(assigned_at)
+            .bind(&c.handover_id)
+            .execute(&mut *tx)
+            .await?;
+            let next_gen = agen.unwrap_or(0) + 1;
+            sqlx::query(
+                "UPDATE pipelines SET worker_id = $2, assignment_id = $3, \
+                 assignment_generation = $4, assigned_at = now(), assignment_origin = 'handover', \
+                 dispatch_frozen_by = NULL, updated_at = now() WHERE id = $1",
+            )
+            .bind(&pipeline)
+            .bind(&target)
+            .bind(&c.new_assignment_id)
+            .bind(next_gen)
+            .execute(&mut *tx)
+            .await?;
+            // The origin is safe: its unit and last command are history now.
+            for table in ["dispatches", "execution_reservations"] {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE pipeline_id = $1"
+                )))
+                .bind(&pipeline)
+                .execute(&mut *tx)
+                .await?;
+            }
+            let desired: String = row.try_get("desired_state")?;
+            let current_gen: i64 = row.try_get("generation")?;
+            let failed: Option<i64> = row.try_get("failure_generation")?;
+            let runnable = desired == "running" && failed != Some(current_gen);
+            if runnable {
+                sqlx::query(
+                    "INSERT INTO execution_reservations (pipeline_id, worker_id, incarnation, \
+                     generation, origin) VALUES ($1, $2, $3, $4, 'handover')",
+                )
+                .bind(&pipeline)
+                .bind(&target)
+                .bind(&c.target_incarnation)
+                .bind(current_gen)
+                .execute(&mut *tx)
+                .await?;
+            }
+            sqlx::query("DELETE FROM target_holds WHERE handover_id = $1")
+                .bind(&c.handover_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE handovers SET phase = 'cutover_committed', revision = revision + 1, \
+                 new_assignment_id = $2, new_assignment_generation = $3, cutover_at = now(), \
+                 target_incarnation = $4, blocker = NULL, blocker_message = NULL, \
+                 updated_at = now() WHERE id = $1",
+            )
+            .bind(&c.handover_id)
+            .bind(&c.new_assignment_id)
+            .bind(next_gen)
+            .bind(&c.target_incarnation)
+            .execute(&mut *tx)
+            .await?;
+            let message = format!(
+                "cutover: {} retired; {} (generation {next_gen}) on {target}; {}",
+                h.origin.assignment_id,
+                c.new_assignment_id,
+                if runnable { "hold converted to the execution unit" } else { "hold released" }
+            );
+            event(&mut tx, &c.handover_id, HandoverPhase::CutoverCommitted, &message).await?;
+            let updated = fetch_handover(&mut tx, &c.handover_id).await?;
+            tx.commit().await?;
+            Ok(Ok(updated.ok_or(sqlx::Error::RowNotFound)?))
+        };
+        handover_result(self.bounded(work).await?, &c.handover_id)
+    }
+
+    async fn set_handover_blocker(
+        &self,
+        id: &str,
+        blocker: Option<(&str, &str)>,
+    ) -> Result<(), StoreError> {
+        let update = sqlx::query(
+            "UPDATE handovers SET blocker = $2, blocker_message = $3, updated_at = now() \
+             WHERE id = $1 AND phase NOT IN ('completed', 'cancelled') \
+             AND (blocker, blocker_message) IS DISTINCT FROM ($2, $3)",
+        )
+        .bind(id)
+        .bind(blocker.map(|b| b.0))
+        .bind(blocker.map(|b| b.1))
+        .execute(&self.pool);
+        self.bounded(update).await.map(|_| ())
+    }
+
+    async fn assignment_history(
+        &self,
+        id: &PipelineId,
+    ) -> Result<Vec<HistoricalAssignment>, StoreError> {
+        let rows = self
+            .bounded(
+                sqlx::query(
+                    "SELECT * FROM assignment_history WHERE pipeline_id = $1 \
+                     ORDER BY assignment_generation",
+                )
+                .bind(id.as_str())
+                .fetch_all(&self.pool),
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let get = |name: &str| corrupt(name);
+                Ok(HistoricalAssignment {
+                    assignment_id: row
+                        .try_get("assignment_id")
+                        .map_err(|_| get("assignment_id"))?,
+                    generation: generation(
+                        row.try_get("assignment_generation").map_err(|_| get("generation"))?,
+                    )?,
+                    worker_id: row.try_get("worker_id").map_err(|_| get("worker_id"))?,
+                    origin: row.try_get("origin").map_err(|_| get("origin"))?,
+                    assigned_at: row.try_get("assigned_at").map_err(|_| get("assigned_at"))?,
+                    retired_at: row.try_get("retired_at").map_err(|_| get("retired_at"))?,
+                    handover_id: row.try_get("handover_id").map_err(|_| get("handover_id"))?,
+                })
+            })
+            .collect()
+    }
+
+    async fn set_maintenance(
+        &self,
+        worker_id: &str,
+        on: bool,
+        reason: &str,
+    ) -> Result<(WorkerRecord, bool), StoreError> {
+        let sql = format!(
+            "UPDATE workers SET maintenance = $2, \
+             maintenance_since = CASE WHEN $2 THEN now() ELSE NULL END, \
+             maintenance_reason = CASE WHEN $2 THEN $3 ELSE NULL END \
+             WHERE id = $1 AND maintenance IS DISTINCT FROM $2 RETURNING {WORKER_COLUMNS}"
+        );
+        let row = self
+            .bounded(
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(worker_id)
+                    .bind(on)
+                    .bind(reason)
+                    .fetch_optional(&self.pool),
+            )
+            .await?;
+        if let Some(row) = row {
+            return Ok((decode_worker(&row)?, true));
+        }
+        match self.workers().await?.into_iter().find(|w| w.id == worker_id) {
+            Some(w) => Ok((w, false)),
+            None => Err(StoreError::RecoveryRejected(RecoveryRejection::NeverAuthorized)),
+        }
     }
 
     async fn ping(&self) -> Result<(), StoreError> {
         self.bounded(sqlx::query("SELECT 1").execute(&self.pool)).await.map(|_| ())
     }
+}
+
+type Fetched = Result<HandoverRecord, Option<HandoverRejection>>;
+
+fn handover_result(result: Fetched, id: &str) -> Result<HandoverRecord, StoreError> {
+    match result {
+        Ok(h) => Ok(h),
+        Err(None) => Err(StoreError::HandoverNotFound(id.to_owned())),
+        Err(Some(r)) => Err(StoreError::HandoverRejected(r)),
+    }
+}
+
+async fn fetch_handover(tx: &mut Tx<'_>, id: &str) -> Result<Option<HandoverRecord>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {HANDOVER_COLUMNS} FROM handovers h \
+         LEFT JOIN target_holds th ON th.handover_id = h.id WHERE h.id = $1"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(id).fetch_optional(&mut **tx).await?;
+    row.as_ref().map(decode_handover).transpose().map_err(|e| sqlx::Error::Protocol(e.to_string()))
+}
+
+async fn handover_by_request(
+    tx: &mut Tx<'_>,
+    request_id: &str,
+) -> Result<Option<HandoverRecord>, sqlx::Error> {
+    let id: Option<String> = sqlx::query_scalar("SELECT id FROM handovers WHERE request_id = $1")
+        .bind(request_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    match id {
+        Some(id) => fetch_handover(tx, &id).await,
+        None => Ok(None),
+    }
+}
+
+async fn lock_handover(tx: &mut Tx<'_>, id: &str) -> Result<Option<HandoverRecord>, sqlx::Error> {
+    sqlx::query("SELECT 1 FROM handovers WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    fetch_handover(tx, id).await
+}
+
+/// Writes every mutable column of a handover decided by `handover::advance`.
+async fn write_handover(tx: &mut Tx<'_>, h: &HandoverRecord) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE handovers SET phase = $2, revision = $3, retire_command_id = $4, \
+         retire_dispatched_at = $5, evidence = $6, evidence_at = $7, blocker = $8, \
+         blocker_message = $9, finished_at = $10, updated_at = $11 WHERE id = $1",
+    )
+    .bind(&h.id)
+    .bind(h.phase.as_str())
+    .bind(sql_generation(h.revision))
+    .bind(&h.retire_command_id)
+    .bind(h.retire_dispatched_at)
+    .bind(h.evidence.as_ref().map(Json))
+    .bind(h.evidence_at)
+    .bind(&h.blocker)
+    .bind(&h.blocker_message)
+    .bind(h.finished_at)
+    .bind(h.updated_at)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+}
+
+async fn event(
+    tx: &mut Tx<'_>,
+    id: &str,
+    phase: HandoverPhase,
+    message: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO handover_events (handover_id, phase, message) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(phase.as_str())
+        .bind(message)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+}
+
+fn decode_handover(row: &PgRow) -> Result<HandoverRecord, StoreError> {
+    let text = |name: &str| row.try_get::<String, _>(name).map_err(|_| corrupt(name));
+    let opt = |name: &str| row.try_get::<Option<String>, _>(name).map_err(|_| corrupt(name));
+    let time = |name: &str| {
+        row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(name).map_err(|_| corrupt(name))
+    };
+    let int = |name: &str| row.try_get::<i64, _>(name).map_err(|_| corrupt(name));
+    let Json(request): Json<serde_json::Value> =
+        row.try_get("request").map_err(|_| corrupt("request"))?;
+    let evidence: Option<Json<serde_json::Value>> =
+        row.try_get("evidence").map_err(|_| corrupt("evidence"))?;
+    let new_gen: Option<i64> = row
+        .try_get("new_assignment_generation")
+        .map_err(|_| corrupt("new_assignment_generation"))?;
+    Ok(HandoverRecord {
+        id: text("id")?,
+        pipeline_id: PipelineId::new(text("pipeline_id")?).map_err(|_| corrupt("pipeline_id"))?,
+        request_id: text("request_id")?,
+        request,
+        mode: HandoverMode::parse(&text("mode")?).ok_or(corrupt("mode"))?,
+        phase: HandoverPhase::parse(&text("phase")?).ok_or(corrupt("phase"))?,
+        revision: generation(int("revision")?)?,
+        reason: text("reason")?,
+        origin: HandoverOrigin {
+            worker_id: text("origin_worker_id")?,
+            assignment_id: text("origin_assignment_id")?,
+            assignment_generation: generation(int("origin_assignment_generation")?)?,
+            incarnation: text("origin_incarnation")?,
+        },
+        requested_target: opt("requested_target")?,
+        target_worker_id: opt("target_worker_id")?,
+        target_incarnation: opt("target_incarnation")?,
+        hold: match opt("th_worker")? {
+            None => None,
+            Some(worker_id) => Some(TargetHold {
+                worker_id,
+                incarnation: text("th_incarnation")?,
+                reserved_at: row.try_get("th_at").map_err(|_| corrupt("th_at"))?,
+            }),
+        },
+        retire_command_id: opt("retire_command_id")?,
+        retire_dispatched_at: time("retire_dispatched_at")?,
+        evidence: evidence.map(|Json(v)| v),
+        evidence_at: time("evidence_at")?,
+        new_assignment_id: opt("new_assignment_id")?,
+        new_assignment_generation: new_gen.map(generation).transpose()?,
+        blocker: opt("blocker")?,
+        blocker_message: opt("blocker_message")?,
+        cutover_at: time("cutover_at")?,
+        finished_at: time("finished_at")?,
+        created_at: row.try_get("created_at").map_err(|_| corrupt("created_at"))?,
+        updated_at: row.try_get("updated_at").map_err(|_| corrupt("updated_at"))?,
+    })
 }
 
 pub(crate) fn declare_outcome(
@@ -1061,6 +1796,13 @@ fn decode_worker(row: &PgRow) -> Result<WorkerRecord, StoreError> {
             .map_err(|_| get("previous_incarnation"))?,
         recovery_reason: row.try_get("recovery_reason").map_err(|_| get("recovery_reason"))?,
         recovered_at: row.try_get("recovered_at").map_err(|_| get("recovered_at"))?,
+        maintenance: row.try_get("maintenance").map_err(|_| get("maintenance"))?,
+        maintenance_since: row
+            .try_get("maintenance_since")
+            .map_err(|_| get("maintenance_since"))?,
+        maintenance_reason: row
+            .try_get("maintenance_reason")
+            .map_err(|_| get("maintenance_reason"))?,
     })
 }
 

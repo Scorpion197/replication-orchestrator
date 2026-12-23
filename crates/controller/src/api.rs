@@ -15,6 +15,7 @@ use serde_json::json;
 use tracing::error;
 
 use crate::{
+    handover::{DrainBody, EvidenceBody, HandoverBody},
     profiles::CreatePipeline,
     scheduling::ResourceRequest,
     service::{Controller, RecoverRequest, ServiceError},
@@ -38,6 +39,14 @@ pub fn router<S: Catalog, W: WorkerApi>(controller: Arc<Controller<S, W>>) -> Ro
         .route("/v1/workers", get(workers::<S, W>))
         .route("/v1/workers/{id}", get(worker::<S, W>))
         .route("/v1/workers/{id}/recover", post(recover::<S, W>))
+        .route("/v1/workers/{id}/drain", post(drain::<S, W>))
+        .route("/v1/workers/{id}/undrain", post(undrain::<S, W>))
+        .route("/v1/pipelines/{id}/handover", post(request_handover::<S, W>))
+        .route("/v1/pipelines/{id}/assignments", get(assignment_history::<S, W>))
+        .route("/v1/handovers", get(list_handovers::<S, W>))
+        .route("/v1/handovers/{id}", get(get_handover::<S, W>))
+        .route("/v1/handovers/{id}/cancel", post(cancel_handover::<S, W>))
+        .route("/v1/handovers/{id}/recovery-evidence", post(recovery_evidence::<S, W>))
         .fallback(|| async {
             ApiError::new(StatusCode::NOT_FOUND, "route_not_found", "no such route")
         })
@@ -137,6 +146,18 @@ impl From<ServiceError> for ApiError {
             ),
             ServiceError::WorkerUnavailable(reason) => {
                 Self::new(S::SERVICE_UNAVAILABLE, "worker_unavailable", reason)
+            }
+            ServiceError::Store(StoreError::HandoverNotFound(id)) => {
+                Self::new(S::NOT_FOUND, "handover_not_found", format!("handover {id} not found"))
+            }
+            ServiceError::Store(StoreError::HandoverRejected(reason)) => {
+                Self::new(S::CONFLICT, "handover_rejected", reason.to_string())
+            }
+            ServiceError::HandoverPrecondition(reason) => {
+                Self::new(S::CONFLICT, "handover_rejected", reason)
+            }
+            ServiceError::InvalidRequest(reason) => {
+                Self::new(S::UNPROCESSABLE_ENTITY, "invalid_request", reason)
             }
             ServiceError::ShuttingDown => Self::new(
                 S::SERVICE_UNAVAILABLE,
@@ -323,4 +344,85 @@ async fn queue<S: Catalog, W: WorkerApi>(
     })?;
     let limit = query.limit.unwrap_or(QUEUE_DEFAULT).clamp(1, QUEUE_MAX);
     Ok(Json(c.queue(limit).await?).into_response())
+}
+
+async fn request_handover<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    Path(id): Path<String>,
+    body: Result<Json<HandoverBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let Json(request) = body.map_err(|r| bad_json(&r))?;
+    let (created, view) = c.request_handover(&id, request).await?;
+    let status = if created { StatusCode::ACCEPTED } else { StatusCode::OK };
+    Ok((status, Json(view)).into_response())
+}
+
+async fn assignment_history<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let current = c.get(&id).await?.assignment;
+    let history = c.store.assignment_history(&id).await.map_err(ServiceError::from)?;
+    Ok(Json(json!({ "current": current, "history": history })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HandoverQuery {
+    #[serde(default)]
+    active: bool,
+    limit: Option<usize>,
+}
+
+/// Newest first; `active=true` lists only nonterminal ones.
+async fn list_handovers<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    query: Result<Query<HandoverQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(query) = query.map_err(|r| {
+        ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", strip_quoted(&r.body_text()))
+    })?;
+    let limit = query.limit.unwrap_or(QUEUE_DEFAULT).clamp(1, QUEUE_MAX);
+    Ok(Json(json!({ "handovers": c.list_handovers(query.active, limit).await? })).into_response())
+}
+
+async fn get_handover<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    Ok(Json(c.get_handover(&id).await?).into_response())
+}
+
+async fn cancel_handover<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    Ok(Json(c.cancel_handover(&id).await?).into_response())
+}
+
+async fn recovery_evidence<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    Path(id): Path<String>,
+    body: Result<Json<EvidenceBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(request) = body.map_err(|r| bad_json(&r))?;
+    Ok(Json(c.submit_evidence(&id, request).await?).into_response())
+}
+
+async fn drain<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    Path(id): Path<String>,
+    body: Option<Json<DrainBody>>,
+) -> Result<Response, ApiError> {
+    let request = body.map(|Json(b)| b).unwrap_or_default();
+    Ok((StatusCode::ACCEPTED, Json(c.drain(&id, request).await?)).into_response())
+}
+
+async fn undrain<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    Ok(Json(c.undrain(&id).await?).into_response())
 }

@@ -10,6 +10,13 @@
 #   cp.sh budgets                       (source slot budgets)
 #   cp.sh queue                         (running intents not executing yet)
 #   cp.sh recover <worker> <old-incarnation> <new-incarnation> "<reason>"
+#   cp.sh handover <name> [worker|auto] [planned|recovery]   (move off the current worker)
+#   cp.sh handovers [all]               (active ones; "all" includes finished)
+#   cp.sh handover-status <handover-id> (phase, blocker, evidence, events)
+#   cp.sh cancel <handover-id>          (only before retirement is sent)
+#   cp.sh evidence <handover-id> <old-incarnation>   (assisted recovery; asks to confirm)
+#   cp.sh history <name>                (current and retired assignments)
+#   cp.sh drain|undrain <worker> ["<reason>"]
 #   cp.sh ready
 set -uo pipefail
 BASE=${BASE:-http://127.0.0.1:8080}
@@ -73,6 +80,7 @@ for w in json.load(sys.stdin)["workers"]:
         cap.get("active_executions", "-"), cap.get("max_active_executions", "-"),
         b["reserved_executions"], b["effective_limit"], b["configured_limit"],
         ",".join(w["assigned_pipelines"]) or "-"))
+    if w.get("maintenance"): print(" " * 10 + "MAINTENANCE since %s: %s holds=%s" % (w.get("maintenance_since"), w.get("maintenance_reason"), ",".join(w.get("target_holds") or []) or "-"))
     print(" " * 10 + "sources=%s over_budget=%s blocker=%s" % (
         ",".join(b["capabilities"]["sources"]) or "-", b["over_budget"], b["placement_blocker"] or "-"))
     if b.get("inconsistent"): print(" " * 10 + "inconsistent: " + b["inconsistent"])
@@ -82,6 +90,58 @@ for w in json.load(sys.stdin)["workers"]:
     gen=${3:-$(curl -sS "$BASE/v1/pipelines/$name" | python3 -c 'import sys,json; print(json.load(sys.stdin)["generation"])')}
     call POST "/v1/pipelines/$name/retry" "{\"expected_generation\":$gen}" ;;
   ready) call GET /readyz ;;
+  handover)
+    target=${3:-auto}; mode=${4:-planned}
+    t=null; [ "$target" != "auto" ] && t="\"$target\""
+    body=$(curl -sS "$BASE/v1/pipelines/$name" | python3 -c '
+import sys, json, time
+p = json.load(sys.stdin); a = p["assignment"]
+print(json.dumps({"mode": sys.argv[2], "target_worker_id": json.loads(sys.argv[1]),
+  "expected_assignment_id": a["assignment_id"], "expected_assignment_generation": a["assignment_generation"],
+  "request_id": "cli-%s-%s-%d" % (p["id"], a["assignment_generation"], time.time()), "reason": "operator request"}))' "$t" "$mode")
+    call POST "/v1/pipelines/$name/handover" "$body" ;;
+  handovers)
+    q="?active=true"; [ "$name" = "all" ] && q=""
+    curl -sS "$BASE/v1/handovers$q" | python3 -c '
+import sys, json
+for h in json.load(sys.stdin)["handovers"]:
+    t = h.get("target") or {}
+    b = h.get("blocker") or {}
+    print("%-40s %-10s mode=%-8s phase=%-18s %s -> %s blocker=%s" % (
+        h["handover_id"], h["pipeline_id"], h["mode"], h["phase"], h["origin"]["worker_id"],
+        t.get("worker_id", "auto"), b.get("code", "-")))
+    if b.get("message"): print(" " * 41 + b["message"][:200])
+' ;;
+  handover-status)
+    curl -sS "$BASE/v1/handovers/$name" | python3 -c '
+import sys, json
+h = json.load(sys.stdin)
+if "error" in h: print(h["error"]); sys.exit(1)
+o, t, b = h["origin"], h.get("target") or {}, h.get("blocker") or {}
+print("handover %s (%s) pipeline=%s phase=%s desired=%s" % (h["handover_id"], h["mode"], h["pipeline_id"], h["phase"], h["desired_state"]))
+print("origin  %s %s gen=%s incarnation=%s observed=%s" % (o["worker_id"], o["assignment_id"], o["assignment_generation"], o["incarnation"], h["origin_observed_state"]))
+print("target  %s incarnation=%s hold=%s authorized=%s" % (t.get("worker_id", "auto"), t.get("incarnation"), t.get("capacity_held"), t.get("execution_authorized")))
+print("blocker %s %s" % (b.get("code", "-"), b.get("message") or ""))
+print("cancellable=%s safe_to_cutover=%s" % (h["cancellable"], h["safe_to_cutover"]))
+if h.get("new_assignment"): print("new assignment %s gen=%s" % (h["new_assignment"]["assignment_id"], h["new_assignment"]["assignment_generation"]))
+if h.get("evidence"): print("evidence " + json.dumps(h["evidence"]))
+for e in h.get("events") or []: print("  %s %-18s %s" % (e["at"][:19], e["phase"], e["message"]))
+' ;;
+  cancel) call POST "/v1/handovers/$name/cancel" ;;
+  evidence)
+    old=${3:?old incarnation}
+    echo "Confirm each item for incarnation $old (see docs/manual-testing-m5.md):"
+    for q in "the old worker process is terminated" "nothing can restart it" \
+             "no active slot for the pipeline (scripts/slots.sh)" \
+             "no ClickHouse query on its database (scripts/slots.sh)" \
+             "no ETL state-store session of the old process"; do
+      read -r -p "  $q? [y/N] " a; [ "$a" = "y" ] || { echo "not confirmed; nothing sent"; exit 1; }
+    done
+    body="{\"expected_origin_incarnation\":\"$old\",\"process_identity\":\"worker process of $old\",\"process_terminated\":true,\"restart_prevented\":true,\"procedure\":\"docs/manual-testing-m5.md#test-5-crash-recovery-with-evidence\",\"checks\":{\"source_sessions\":{\"verified\":true,\"detail\":\"slots.sh: no active slot\"},\"destination_writes\":{\"verified\":true,\"detail\":\"slots.sh: no ClickHouse query\"},\"state_store_writes\":{\"verified\":true,\"detail\":\"process terminated\"}},\"operator\":\"${USER:-operator}\",\"reason\":\"operator-verified crash recovery\"}"
+    call POST "/v1/handovers/$name/recovery-evidence" "$body" ;;
+  history) call GET "/v1/pipelines/$name/assignments" ;;
+  drain) call POST "/v1/workers/$name/drain" "{\"reason\":\"${3:-operator drain}\"}" ;;
+  undrain) call POST "/v1/workers/$name/undrain" ;;
   status)
     path=/v1/pipelines; [ -n "$name" ] && path="/v1/pipelines/$name"
     out=$(curl -sS "$BASE$path" -w '\n%{http_code}') || exit 1
@@ -95,10 +155,12 @@ for p in d.get("pipelines", [d]):
     a = p.get("assignment") or {}
     s = p["scheduling"]
     units = "exec" if s["execution_reserved"] else "-"
-    print("%-14s worker=%-9s origin=%-9s desired=%-8s observed=%-9s condition=%-26s reason=%-26s gen=%-3s units=%s run=%s" % (
-        p["id"], a.get("worker_id", "-"), a.get("origin", "-"), p["desired_state"], p["observed_state"],
+    h = p.get("handover")
+    if h: units += " handover=%s(%s)" % (h["phase"], h["handover_id"])
+    print("%-14s agen=%-2s worker=%-9s origin=%-9s desired=%-8s observed=%-9s condition=%-26s reason=%-26s gen=%-3s units=%s run=%s" % (
+        p["id"], a.get("assignment_generation", "-"), a.get("worker_id", "-"), a.get("origin", "-"), p["desired_state"], p["observed_state"],
         p["condition"], p["reason"], p["generation"], units, run))
     if p.get("detail"): print(" " * 11 + "detail: " + " ".join(p["detail"].split())[:200])
 ' ;;
-  *) sed -n '2,14p' "$0"; exit 2 ;;
+  *) sed -n '2,21p' "$0"; exit 2 ;;
 esac

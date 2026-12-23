@@ -229,6 +229,7 @@ async fn serve(config: ManagedConfig) -> ExitCode {
         AgentSettings {
             worker_id: config.agent.id.clone(),
             max_pipelines: config.agent.max_pipelines,
+            max_retired_assignments: config.agent.max_retired_assignments,
         },
         incarnation.clone(),
     );

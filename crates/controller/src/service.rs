@@ -71,6 +71,10 @@ pub enum ServiceError {
     Incompatible(String),
     #[error("control plane is shutting down")]
     ShuttingDown,
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+    #[error("handover rejected: {0}")]
+    HandoverPrecondition(String),
 }
 
 #[derive(Debug)]
@@ -128,14 +132,27 @@ pub struct PipelineView {
     pub failure: Option<FailureView>,
     pub dispatch: Option<DispatchView>,
     pub scheduling: SchedulingView,
+    /// Active handover, if any.
+    pub handover: Option<ActiveHandoverView>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ActiveHandoverView {
+    pub handover_id: String,
+    pub phase: ro_store::HandoverPhase,
+    /// Ordinary dispatch to the current assignment is frozen.
+    pub dispatch_frozen: bool,
+    pub target_hold: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct AssignmentView {
     pub worker_id: String,
     pub assignment_id: String,
+    /// 1 for the first binding, +1 per handover cutover.
+    pub assignment_generation: u64,
     pub assigned_at: DateTime<Utc>,
     pub origin: AssignmentOrigin,
     pub authorized_incarnation: Option<String>,
@@ -283,6 +300,16 @@ pub struct WorkerView {
     pub assigned_pipelines: Vec<PipelineId>,
     pub recovery: Option<RecoveryView>,
     pub budget: WorkerBudgetView,
+    /// Controller-side maintenance (drain); distinct from `draining`, which
+    /// is the worker process shutting down.
+    pub maintenance: bool,
+    pub maintenance_since: Option<DateTime<Utc>>,
+    pub maintenance_reason: Option<String>,
+    /// Pipelines holding a handover target unit here.
+    pub target_holds: Vec<PipelineId>,
+    /// Retirement tombstones reported by the current incarnation.
+    pub retirements: Option<usize>,
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -405,10 +432,15 @@ pub fn assess_record(
             Verification::Verified => {
                 let info = st.info.as_ref().expect("checked");
                 let inventory = st.inventory.as_ref().expect("checked");
+                // Only the current assignment's execution counts; a retired
+                // one on the same worker is history.
+                let current = record.assignment.as_ref().map(|a| a.assignment_id.as_str());
                 Placement::Observed {
                     incarnation: &info.incarnation,
                     info,
-                    execution: inventory.get(record.id()),
+                    execution: inventory
+                        .get(record.id())
+                        .filter(|e| Some(e.assignment_id.as_str()) == current),
                 }
             }
         },
@@ -465,7 +497,7 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
         self.intent_committed();
     }
 
-    fn accepting(&self) -> Result<(), ServiceError> {
+    pub(crate) fn accepting(&self) -> Result<(), ServiceError> {
         if self.health.accepting.load(Ordering::SeqCst) {
             Ok(())
         } else {
@@ -721,7 +753,7 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
     }
 
     /// A manual binding needs a verified worker that resolves every profile.
-    fn check_compatible(
+    pub(crate) fn check_compatible(
         &self,
         record: &PipelineRecord,
         worker_id: &str,
@@ -798,9 +830,18 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             .slots()
             .map(|slot| {
                 let mut assigned = Vec::new();
+                let mut holds = Vec::new();
                 for record in pipelines.iter().flatten() {
                     if record.assignment.as_ref().is_some_and(|a| a.worker_id == slot.id) {
                         assigned.push(record.id().clone());
+                    }
+                    if record
+                        .handover
+                        .as_ref()
+                        .and_then(|h| h.hold.as_ref())
+                        .is_some_and(|h| h.worker_id == slot.id)
+                    {
+                        holds.push(record.id().clone());
                     }
                 }
                 let record = records.as_ref().and_then(|r| r.iter().find(|w| w.id == slot.id));
@@ -831,7 +872,10 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
                         states: account.snapshot.states.into_iter().collect(),
                     },
                 };
-                self.worker_view(&slot.id, &slot.endpoint, &state, record, assigned, budget)
+                let mut view =
+                    self.worker_view(&slot.id, &slot.endpoint, &state, record, assigned, budget);
+                view.target_holds = holds;
+                view
             })
             .collect()
     }
@@ -893,6 +937,16 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
                 })
             }),
             budget,
+            maintenance: record.is_some_and(|r| r.maintenance),
+            maintenance_since: record.and_then(|r| r.maintenance_since),
+            maintenance_reason: record.and_then(|r| r.maintenance_reason.clone()),
+            target_holds: Vec::new(),
+            retirements: st.inventory.as_ref().map(|i| i.retirements.len()),
+            features: st
+                .info
+                .as_ref()
+                .map(|i| i.features.iter().cloned().collect())
+                .unwrap_or_default(),
         }
     }
 
@@ -954,7 +1008,17 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             return fail("the replacement already reports executions; it must start empty");
         }
         let records = self.store.list().await?;
-        let (previous_state, notes) = previous_state(&st, &request.expected_incarnation, &records);
+        let (previous_state, mut notes) =
+            previous_state(&st, &request.expected_incarnation, &records);
+        for r in &records {
+            let bound = r.assignment.as_ref().is_some_and(|a| a.worker_id == worker_id);
+            if let (true, Some(h)) = (bound, &r.dispatch_frozen_by) {
+                notes.push(format!(
+                    "{}: frozen by handover {h}; this recovery gives it no new authority",
+                    r.id()
+                ));
+            }
+        }
         if previous_state != "clean" && !request.acknowledge_uncertainty {
             return Err(ServiceError::RecoveryPrecondition(format!(
                 "the previous incarnation's last state is {previous_state}: {}; review it and \
@@ -1059,9 +1123,16 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             at: f.at,
             blocking: blocked,
         });
+        let handover = record.handover.as_ref().map(|h| ActiveHandoverView {
+            handover_id: h.id.clone(),
+            phase: h.phase,
+            dispatch_frozen: record.dispatch_frozen_by.is_some(),
+            target_hold: h.hold.as_ref().map(|x| format!("{}/{}", x.worker_id, x.incarnation)),
+        });
         let assignment = record.assignment.as_ref().map(|a| AssignmentView {
             worker_id: a.worker_id.clone(),
             assignment_id: a.assignment_id.clone(),
+            assignment_generation: a.generation,
             assigned_at: a.assigned_at,
             origin: a.origin,
             authorized_incarnation: worker.as_ref().and_then(|w| w.authorized.clone()),
@@ -1131,6 +1202,7 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             failure,
             dispatch,
             scheduling,
+            handover,
             created_at: record.created_at,
             updated_at: record.updated_at,
         }

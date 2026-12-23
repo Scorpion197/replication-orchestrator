@@ -9,9 +9,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use futures_util::future::join_all;
 use ro_common::{EtlPipelineId, PipelineId, RuntimeOptions, Secret};
 use ro_store::{
-    Admission, AdmitOutcome, AllocationRejection, AssignRejection, AssignmentOrigin, Budgets,
-    Catalog, Created, DesiredState, FailureMarker, IdentityConflict, PgStore, PipelineDefinition,
-    PlaceOutcome, Placement, Resources, RetryRejection, StoreError, StoreSettings,
+    Admission, AdmitOutcome, Advance, AllocationRejection, AssignRejection, AssignmentOrigin,
+    Budgets, Catalog, Created, Cutover, DesiredState, Dispatch, FailureMarker, HandoverMode,
+    HandoverPhase, HandoverRecord, HandoverRejection, HandoverRequest, IdentityConflict, PgStore,
+    PipelineDefinition, PlaceOutcome, Placement, Recovery, Resources, RetryRejection, StoreError,
+    StoreSettings, TargetReservation,
 };
 use sqlx::{Connection, Executor, PgConnection};
 
@@ -295,13 +297,15 @@ async fn db05_stale_failure_writes_are_rejected() {
     let db = TestDb::new().await;
     let id = PipelineId::new("orders").unwrap();
     db.store.create(definition("orders"), Some(resources(2))).await.unwrap();
+    db.store.sync_budgets(&budgets(100, &[("worker-a", 2)])).await.unwrap();
+    db.store.assign(&id, "worker-a", "a1").await.unwrap();
     let running = db.store.set_desired(&id, DesiredState::Running).await.unwrap().record.generation;
 
     // Not current: generation 1 was a stopped intent.
-    assert!(!db.store.record_failure(&id, &marker(1, "a-1")).await.unwrap());
-    assert!(db.store.record_failure(&id, &marker(running, "a-2")).await.unwrap());
+    assert!(!db.store.record_failure(&id, "a1", &marker(1, "a-1")).await.unwrap());
+    assert!(db.store.record_failure(&id, "a1", &marker(running, "a-2")).await.unwrap());
     // Idempotent, and never overwritten by another report for the same generation.
-    assert!(db.store.record_failure(&id, &marker(running, "a-3")).await.unwrap());
+    assert!(db.store.record_failure(&id, "a1", &marker(running, "a-3")).await.unwrap());
     let record = db.store.get(&id).await.unwrap();
     assert!(record.is_blocked());
     assert_eq!(record.failure.as_ref().unwrap().run, "a-2");
@@ -310,7 +314,7 @@ async fn db05_stale_failure_writes_are_rejected() {
     db.store.set_desired(&id, DesiredState::Stopped).await.unwrap();
     let newer = db.store.set_desired(&id, DesiredState::Running).await.unwrap().record;
     assert!(!newer.is_blocked());
-    assert!(!db.store.record_failure(&id, &marker(running, "a-4")).await.unwrap());
+    assert!(!db.store.record_failure(&id, "a1", &marker(running, "a-4")).await.unwrap());
     assert!(!db.store.get(&id).await.unwrap().is_blocked());
     db.drop_db().await;
 }
@@ -321,6 +325,8 @@ async fn db06_concurrent_retries_accept_one_generation() {
     let db = TestDb::new().await;
     let id = PipelineId::new("orders").unwrap();
     db.store.create(definition("orders"), Some(resources(2))).await.unwrap();
+    db.store.sync_budgets(&budgets(100, &[("worker-a", 2)])).await.unwrap();
+    db.store.assign(&id, "worker-a", "a1").await.unwrap();
     assert!(matches!(
         db.store.retry(&id, 1).await,
         Err(StoreError::RetryRejected(RetryRejection::NotDesiredRunning))
@@ -330,7 +336,7 @@ async fn db06_concurrent_retries_accept_one_generation() {
         db.store.retry(&id, g).await,
         Err(StoreError::RetryRejected(RetryRejection::NotBlocked))
     ));
-    db.store.record_failure(&id, &marker(g, "a-1")).await.unwrap();
+    db.store.record_failure(&id, "a1", &marker(g, "a-1")).await.unwrap();
 
     let results = join_all((0..16).map(|_| {
         let store = db.store.clone();
@@ -631,11 +637,13 @@ async fn m4_c05_stale_placements_and_releases_are_rejected() {
         s.place(&placement("p0", g, "worker-a")).await.unwrap(),
         PlaceOutcome::Placed(_)
     ));
+    let aid = s.get(&id).await.unwrap().assignment.unwrap().assignment_id;
+    let aid = aid.as_str();
     // Desired running: nothing to release.
-    assert!(!s.release_execution(&id, g).await.unwrap());
+    assert!(!s.release_execution(&id, aid, g).await.unwrap());
     let stopped = s.set_desired(&id, DesiredState::Stopped).await.unwrap().record.generation;
-    assert!(!s.release_execution(&id, g).await.unwrap(), "older generation");
-    let results = join_all((0..4).map(|_| s.release_execution(&id, stopped))).await;
+    assert!(!s.release_execution(&id, aid, g).await.unwrap(), "older generation");
+    let results = join_all((0..4).map(|_| s.release_execution(&id, aid, stopped))).await;
     assert_eq!(results.iter().filter(|r| *r.as_ref().unwrap()).count(), 1, "released once");
     // A newer admission survives a stale release.
     let g = s.set_desired(&id, DesiredState::Running).await.unwrap().record.generation;
@@ -649,7 +657,7 @@ async fn m4_c05_stale_placements_and_releases_are_rejected() {
         reported_limit: 4,
     };
     assert_eq!(s.admit(&admission).await.unwrap(), AdmitOutcome::Reserved);
-    assert!(!s.release_execution(&id, stopped).await.unwrap());
+    assert!(!s.release_execution(&id, aid, stopped).await.unwrap());
     assert!(s.get(&id).await.unwrap().execution_reservation.is_some());
     db.drop_db().await;
 }
@@ -673,8 +681,9 @@ async fn m4_c06_lowered_budgets_keep_reservations_and_block_new_ones() {
     // worker limit is now below its reservations.
     let id = PipelineId::new("p0").unwrap();
     s.set_desired(&id, DesiredState::Stopped).await.unwrap();
-    let stopped = s.get(&id).await.unwrap().generation;
-    assert!(s.release_execution(&id, stopped).await.unwrap());
+    let current = s.get(&id).await.unwrap();
+    let (stopped, aid) = (current.generation, current.assignment.unwrap().assignment_id);
+    assert!(s.release_execution(&id, &aid, stopped).await.unwrap());
     let g = s.set_desired(&id, DesiredState::Running).await.unwrap().record.generation;
     let bound = s.get(&id).await.unwrap().assignment.unwrap();
     let admission = Admission {
@@ -810,5 +819,300 @@ async fn m4_c25_undeclared_or_unknown_scopes_fail_closed() {
             AllocationRejection::NotConfigured { .. }
         )))
     ));
+    db.drop_db().await;
+}
+
+// ---- Milestone 5: handover workflow ----
+
+/// `n` pipelines placed and running on worker-a; worker-b authorized.
+async fn placed(s: &PgStore, n: usize, b_limit: u32) -> Vec<PipelineId> {
+    s.sync_budgets(&budgets(100, &[("worker-a", 10), ("worker-b", b_limit)])).await.unwrap();
+    let generations = running_queue(s, n, 1, &["worker-a", "worker-b"]).await;
+    let mut ids = Vec::new();
+    for (i, g) in generations.iter().enumerate() {
+        let outcome = s.place(&placement(&format!("p{i}"), *g, "worker-a")).await.unwrap();
+        assert!(matches!(outcome, PlaceOutcome::Placed(_)));
+        ids.push(PipelineId::new(format!("p{i}")).unwrap());
+    }
+    ids
+}
+
+fn handover_request(id: &PipelineId, key: &str) -> HandoverRequest {
+    HandoverRequest {
+        handover_id: format!("h-{key}"),
+        pipeline_id: id.clone(),
+        request_id: key.into(),
+        request: serde_json::json!({ "key": key }),
+        mode: HandoverMode::Planned,
+        reason: "test".into(),
+        expected_assignment_id: format!("{id}-worker-a"),
+        expected_assignment_generation: 1,
+        target: None,
+    }
+}
+
+fn hold_on_b(handover_id: &str, revision: u64) -> TargetReservation {
+    TargetReservation {
+        handover_id: handover_id.into(),
+        revision,
+        worker_id: "worker-b".into(),
+        incarnation: "worker-b-inc".into(),
+        reported_limit: 100,
+    }
+}
+
+/// Requests, reserves on worker-b, retires and accepts evidence.
+async fn origin_safe(s: &PgStore, id: &PipelineId, key: &str) -> HandoverRecord {
+    let (h, _) = s.request_handover(&handover_request(id, key)).await.unwrap();
+    let h = s.reserve_target(&hold_on_b(&h.id, h.revision)).await.unwrap();
+    let retire = Advance::BeginRetirement { command_id: format!("retire/{}", h.id) };
+    let h = s.advance_handover(&h.id, Some(h.revision), &retire).await.unwrap();
+    let evidence = Advance::AcceptEvidence { evidence: serde_json::json!({ "class": "test" }) };
+    s.advance_handover(&h.id, Some(h.revision), &evidence).await.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m5_c01_populated_m4_catalog_migrates_with_first_generations() {
+    let (db, mut conn) = m3_database().await;
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"));
+    let mut m4 = sqlx::migrate::Migrator::new(dir).await.unwrap();
+    m4.migrations =
+        m4.migrations.iter().filter(|m| m.version <= 3).cloned().collect::<Vec<_>>().into();
+    m4.run(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let records = s.list().await.unwrap();
+    for r in &records {
+        match &r.assignment {
+            Some(a) => assert_eq!(a.generation, 1, "{}", r.id()),
+            None => assert_eq!(r.id().as_str(), "unbound"),
+        }
+        assert!(r.handover.is_none() && r.dispatch_frozen_by.is_none());
+    }
+    let running = records.iter().find(|r| r.id().as_str() == "running").unwrap();
+    assert_eq!(running.dispatch.as_ref().unwrap().command_id, "asg-running/inc-a/2/running");
+    assert_eq!(running.execution_reservation.as_ref().unwrap().origin, "migrated");
+    assert!(s.handovers(false, 10).await.unwrap().is_empty());
+    assert!(!s.workers().await.unwrap()[0].maintenance);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m5_c02_concurrent_requests_leave_one_active_handover() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    let id = placed(s, 1, 4).await.remove(0);
+    let results = join_all((0..8).map(|i| {
+        let s = s.clone();
+        let r = handover_request(&id, &format!("k{i}"));
+        async move { s.request_handover(&r).await }
+    }))
+    .await;
+    assert_eq!(results.iter().filter(|r| r.as_ref().is_ok_and(|(_, new)| *new)).count(), 1);
+    for r in results.iter().filter(|r| r.is_err()) {
+        assert!(matches!(r, Err(StoreError::HandoverRejected(_))), "{r:?}");
+    }
+    assert_eq!(count(&db, "SELECT count(*) FROM handovers").await, 1);
+    // Replay of the winner's request.
+    let winner = results.into_iter().find_map(Result::ok).unwrap().0;
+    let replay = HandoverRequest {
+        request: winner.request.clone(),
+        ..handover_request(&id, &winner.request_id)
+    };
+    let (again, new) = s.request_handover(&replay).await.unwrap();
+    assert!(!new);
+    assert_eq!(again.id, winner.id);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m5_c05_holds_compete_for_the_last_unit_and_count_as_executions() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    let ids = placed(s, 3, 1).await;
+    let mut handovers = Vec::new();
+    for (i, id) in ids.iter().take(2).enumerate() {
+        handovers
+            .push(s.request_handover(&handover_request(id, &format!("k{i}"))).await.unwrap().0);
+    }
+    let results = join_all(handovers.iter().map(|h| {
+        let s = s.clone();
+        let t = hold_on_b(&h.id, h.revision);
+        async move { s.reserve_target(&t).await }
+    }))
+    .await;
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(count(&db, "SELECT count(*) FROM target_holds").await, 1);
+    // A new placement on worker-b sees the hold.
+    s.create(definition("fresh"), Some(resources(1))).await.unwrap();
+    let fresh = PipelineId::new("fresh").unwrap();
+    let g = s.set_desired(&fresh, DesiredState::Running).await.unwrap().record.generation;
+    assert!(matches!(
+        s.place(&placement("fresh", g, "worker-b")).await.unwrap(),
+        PlaceOutcome::Rejected(AllocationRejection::NoWorkerCapacity { .. })
+    ));
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m5_c07_cancel_and_retirement_dispatch_serialize() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    let ids = placed(s, 6, 10).await;
+    for (i, id) in ids.iter().enumerate() {
+        let (h, _) = s.request_handover(&handover_request(id, &format!("k{i}"))).await.unwrap();
+        let h = s.reserve_target(&hold_on_b(&h.id, h.revision)).await.unwrap();
+        let retire = Advance::BeginRetirement { command_id: format!("retire/{i}") };
+        let (cancel, retire) = tokio::join!(
+            s.advance_handover(&h.id, None, &Advance::Cancel),
+            s.advance_handover(&h.id, Some(h.revision), &retire)
+        );
+        assert!(cancel.is_ok() != retire.is_ok(), "exactly one wins");
+        let r = s.get(id).await.unwrap();
+        let after = s.handover(&h.id).await.unwrap();
+        if retire.is_ok() {
+            assert_eq!(after.phase, HandoverPhase::RetiringOrigin);
+            assert_eq!(r.dispatch_frozen_by.as_deref(), Some(h.id.as_str()));
+            assert!(s.advance_handover(&h.id, None, &Advance::Cancel).await.is_err());
+        } else {
+            assert_eq!(after.phase, HandoverPhase::Cancelled);
+            assert!(r.dispatch_frozen_by.is_none() && after.hold.is_none());
+        }
+    }
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m5_c14_cutover_transfers_authority_and_accounting_atomically() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    let id = placed(s, 1, 4).await.remove(0);
+    let g = s.get(&id).await.unwrap().generation;
+    let dispatch = Dispatch {
+        worker_id: "worker-a".into(),
+        incarnation: "worker-a-inc".into(),
+        generation: g,
+        intent: DesiredState::Running,
+        command_id: "c1".into(),
+        dispatched_at: chrono::Utc::now(),
+    };
+    assert!(s.record_dispatch(&id, "p0-worker-a", &dispatch).await.unwrap());
+    let h = origin_safe(s, &id, "move").await;
+    // Frozen: no dispatch, admission or release for the origin assignment.
+    assert!(!s.record_dispatch(&id, "p0-worker-a", &dispatch).await.unwrap());
+    let admission = Admission {
+        pipeline_id: id.clone(),
+        assignment_id: "p0-worker-a".into(),
+        worker_id: "worker-a".into(),
+        incarnation: "worker-a-inc".into(),
+        generation: g,
+        reported_limit: 10,
+    };
+    assert!(matches!(s.admit(&admission).await.unwrap(), AdmitOutcome::Rejected(_)));
+    // A stale target incarnation cannot cut over.
+    let mut cutover = Cutover {
+        handover_id: h.id.clone(),
+        revision: h.revision,
+        new_assignment_id: "p0-worker-b".into(),
+        target_incarnation: "other".into(),
+    };
+    assert!(s.cutover(&cutover).await.is_err());
+    cutover.target_incarnation = "worker-b-inc".into();
+    let done = s.cutover(&cutover).await.unwrap();
+    assert_eq!(done.phase, HandoverPhase::CutoverCommitted);
+    assert!(s.cutover(&cutover).await.is_err(), "no second cutover");
+    let r = s.get(&id).await.unwrap();
+    let a = r.assignment.as_ref().unwrap();
+    assert_eq!(
+        (a.worker_id.as_str(), a.generation, a.origin),
+        ("worker-b", 2, AssignmentOrigin::Handover)
+    );
+    assert!(r.dispatch.is_none() && r.dispatch_frozen_by.is_none() && r.handover.is_some());
+    let e = r.execution_reservation.as_ref().unwrap();
+    assert_eq!((e.worker_id.as_str(), e.origin.as_str()), ("worker-b", "handover"));
+    assert_eq!(count(&db, "SELECT count(*) FROM target_holds").await, 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM execution_reservations").await, 1);
+    assert_eq!(count(&db, "SELECT count(*) FROM source_reservations").await, 1);
+    let history = s.assignment_history(&id).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!((history[0].assignment_id.as_str(), history[0].generation), ("p0-worker-a", 1));
+    // Old outcomes cannot touch the new assignment.
+    assert!(!s.record_failure(&id, "p0-worker-a", &marker(g, "old")).await.unwrap());
+    // The database itself refuses any other kind of reassignment.
+    let url = format!("postgres://postgres:{ADMIN_PASSWORD}@localhost:{}/{}", port(), db.name);
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    for sql in [
+        "UPDATE pipelines SET worker_id = 'worker-a' WHERE id = 'p0'",
+        "UPDATE pipelines SET assignment_id = 'p0-worker-a', assignment_generation = 3 WHERE id = 'p0'",
+        "UPDATE pipelines SET assignment_id = 'fresh', assignment_generation = 4 WHERE id = 'p0'",
+    ] {
+        assert!(conn.execute(sql).await.is_err(), "{sql}");
+    }
+    let done = s.advance_handover(&h.id, None, &Advance::Complete).await.unwrap();
+    assert_eq!(done.phase, HandoverPhase::Completed);
+    assert!(s.get(&id).await.unwrap().handover.is_none());
+    assert_eq!(s.handover_events(&h.id).await.unwrap().len(), 6);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m5_c20_stopped_cutover_releases_the_hold_without_a_runnable_unit() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    let id = placed(s, 1, 4).await.remove(0);
+    let h = origin_safe(s, &id, "move").await;
+    s.set_desired(&id, DesiredState::Stopped).await.unwrap();
+    let cutover = Cutover {
+        handover_id: h.id.clone(),
+        revision: h.revision,
+        new_assignment_id: "p0-worker-b".into(),
+        target_incarnation: "worker-b-inc".into(),
+    };
+    s.cutover(&cutover).await.unwrap();
+    let r = s.get(&id).await.unwrap();
+    assert!(r.execution_reservation.is_none());
+    assert_eq!(count(&db, "SELECT count(*) FROM target_holds").await, 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM source_reservations").await, 1);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m5_c22_recovery_moves_holds_and_maintenance_blocks_new_units() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    let ids = placed(s, 2, 4).await;
+    let (h, _) = s.request_handover(&handover_request(&ids[0], "k0")).await.unwrap();
+    s.reserve_target(&hold_on_b(&h.id, h.revision)).await.unwrap();
+    let recovery = Recovery {
+        worker_id: "worker-b".into(),
+        expected_incarnation: "worker-b-inc".into(),
+        replacement_incarnation: "worker-b-inc2".into(),
+        reason: "restarted".into(),
+    };
+    s.recover_worker(&recovery).await.unwrap();
+    let h = s.handover(&h.id).await.unwrap();
+    assert_eq!(h.hold.as_ref().unwrap().incarnation, "worker-b-inc2");
+    let (w, changed) = s.set_maintenance("worker-b", true, "drain").await.unwrap();
+    assert!(w.maintenance && changed);
+    assert!(!s.set_maintenance("worker-b", true, "drain").await.unwrap().1);
+    let (h2, _) = s.request_handover(&handover_request(&ids[1], "k1")).await.unwrap();
+    let mut t = hold_on_b(&h2.id, h2.revision);
+    t.incarnation = "worker-b-inc2".into();
+    assert!(matches!(
+        s.reserve_target(&t).await,
+        Err(StoreError::HandoverRejected(HandoverRejection::Allocation(
+            AllocationRejection::Maintenance
+        )))
+    ));
+    assert!(s.set_maintenance("worker-b", false, "").await.unwrap().1);
+    s.reserve_target(&t).await.unwrap();
     db.drop_db().await;
 }

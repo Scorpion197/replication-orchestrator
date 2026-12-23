@@ -22,7 +22,10 @@ use ro_controller::{
     scheduling::PlacementConfig,
     service::{Controller, PipelineView},
 };
-use ro_protocol::{ApplyResult, CallError, IntentCommand, Inventory, WorkerApi, WorkerInfo};
+use ro_protocol::{
+    ApplyResult, CallError, IntentCommand, Inventory, RetireCommand, RetireResult, WorkerApi,
+    WorkerInfo,
+};
 use ro_replication::fake::{FakeRun, FakeRuns, FakeRuntime};
 use ro_store::{Budgets, DesiredState, mem::MemStore};
 use ro_worker::{Agent, AgentSettings, PipelineManager};
@@ -89,7 +92,11 @@ impl Process {
         let agent = Agent::new(
             manager.clone(),
             profiles_config(),
-            AgentSettings { worker_id: worker_id.into(), max_pipelines: 64 },
+            AgentSettings {
+                worker_id: worker_id.into(),
+                max_pipelines: 64,
+                max_retired_assignments: 64,
+            },
             ro_worker::new_incarnation(),
         );
         Self { agent, manager, fake, runs }
@@ -127,6 +134,9 @@ struct Faults {
     replay_inventory: Mutex<Option<Inventory>>,
     applies: AtomicUsize,
     delivered: AtomicUsize,
+    retires: AtomicUsize,
+    hold_retires: AtomicBool,
+    held_retires: Mutex<Vec<RetireCommand>>,
 }
 
 /// The network path to one worker endpoint.
@@ -198,6 +208,30 @@ impl Remote {
         self.faults.applies.load(Ordering::SeqCst)
     }
 
+    /// Retire calls attempted on this endpoint.
+    pub fn retires(&self) -> usize {
+        self.faults.retires.load(Ordering::SeqCst)
+    }
+
+    /// Retire commands sent from now on are delayed until released.
+    pub fn set_hold_retires(&self, hold: bool) {
+        self.faults.hold_retires.store(hold, Ordering::SeqCst);
+    }
+
+    pub fn release_held_retires(&self) -> Vec<RetireResult> {
+        let held = std::mem::take(&mut *self.faults.held_retires.lock().unwrap());
+        held.into_iter().map(|c| self.agent().retire_command(c)).collect()
+    }
+
+    pub fn held_retires(&self) -> Vec<RetireCommand> {
+        self.faults.held_retires.lock().unwrap().clone()
+    }
+
+    /// Delivers a command directly, bypassing faults (a late network copy).
+    pub fn deliver(&self, command: IntentCommand) -> ApplyResult {
+        self.agent().apply_command(command)
+    }
+
     async fn gate(&self) -> Result<(), CallError> {
         if self.faults.hang.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
@@ -210,6 +244,20 @@ impl Remote {
 }
 
 impl WorkerApi for Remote {
+    async fn retire(&self, command: RetireCommand) -> Result<RetireResult, CallError> {
+        self.faults.retires.fetch_add(1, Ordering::SeqCst);
+        self.gate().await?;
+        if self.faults.hold_retires.load(Ordering::SeqCst) {
+            self.faults.held_retires.lock().unwrap().push(command);
+            return Err(CallError::Unavailable("deadline exceeded".into()));
+        }
+        let result = self.agent().retire_command(command);
+        if self.faults.drop_replies.load(Ordering::SeqCst) {
+            return Err(CallError::Unavailable("reply lost".into()));
+        }
+        Ok(result)
+    }
+
     async fn describe(&self) -> Result<WorkerInfo, CallError> {
         self.gate().await?;
         Ok(self.agent().info())
@@ -363,6 +411,11 @@ impl Harness {
         ro_controller::fleet::poll(slot, &self.ctl.store, &self.ctl.settings).await;
     }
 
+    /// One handover coordinator pass.
+    pub async fn handover(&self) {
+        self.ctl.handover_pass().await.unwrap();
+    }
+
     pub async fn pass(&self, worker: &str) {
         let slot = self.ctl.fleet.get(worker).unwrap();
         ro_controller::reconciler::pass(&self.ctl, slot, &self.cancel).await.unwrap();
@@ -374,6 +427,7 @@ impl Harness {
             self.poll(worker).await;
         }
         self.schedule().await;
+        self.ctl.handover_pass().await.unwrap();
         for worker in self.remotes.keys() {
             self.pass(worker).await;
         }

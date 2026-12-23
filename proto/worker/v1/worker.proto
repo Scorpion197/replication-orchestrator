@@ -17,6 +17,10 @@ service WorkerService {
   // Requests Running or Stopped for one pipeline at one intent generation.
   // Idempotent per (assignment, incarnation, generation, intent).
   rpc ApplyIntent(ApplyIntentRequest) returns (ApplyIntentResponse);
+  // Permanently retires one assignment in this incarnation (feature
+  // "retirement/v1"): later starts for it are refused, its run is stopped,
+  // and the result stays visible in ListExecutions. Idempotent per assignment.
+  rpc RetireAssignment(RetireAssignmentRequest) returns (RetireAssignmentResponse);
 }
 
 message DescribeWorkerRequest {
@@ -39,6 +43,10 @@ message DescribeWorkerResponse {
   repeated string source_profiles = 9;
   repeated string destination_profiles = 10;
   repeated string state_profiles = 11;
+  // Optional capabilities, e.g. "retirement/v1" (M5 handover origin).
+  repeated string features = 12;
+  // Retirement tombstones this incarnation keeps; never evicted while it lives.
+  uint32 max_retired_assignments = 13;
 }
 
 message ListExecutionsRequest {
@@ -54,6 +62,8 @@ message ListExecutionsResponse {
   // limit fails with RESOURCE_EXHAUSTED instead of being truncated.
   bool complete = 4;
   repeated Execution executions = 5;
+  // Every retirement this incarnation has recognized, oldest first.
+  repeated Retirement retirements = 6;
 }
 
 enum Intent {
@@ -111,6 +121,10 @@ message PipelineStatus {
   optional ErrorReport last_error = 4;
   bool cleanup_confirmed = 5;
   uint64 version = 6;
+  // Set when the last run ended but an external effect (destination write,
+  // state update) may still be outstanding. Unset means the runtime's
+  // documented completion contract held.
+  optional string unresolved_effects = 7;
 }
 
 // Immutable replication definition. Profiles are names resolved by the
@@ -141,6 +155,8 @@ message ApplyIntentRequest {
   // Stable across replays of the same logical command.
   string command_id = 8;
   Definition definition = 9;
+  // Placement revision of `assignment_id`; increases with every handover.
+  uint64 assignment_generation = 10;
 }
 
 enum ApplyOutcome {
@@ -165,6 +181,8 @@ enum ApplyOutcome {
   APPLY_OUTCOME_DRAINING = 9;
   // The definition cannot be executed here (missing or moved profile).
   APPLY_OUTCOME_INVALID = 10;
+  // The assignment was retired in this incarnation; it can never run again.
+  APPLY_OUTCOME_ASSIGNMENT_RETIRED = 11;
 }
 
 message ApplyIntentResponse {
@@ -174,4 +192,64 @@ message ApplyIntentResponse {
   string incarnation = 4;
   string command_id = 5;
   optional Execution execution = 6;
+}
+
+message RetireAssignmentRequest {
+  uint32 protocol_version = 1;
+  string pipeline_id = 2;
+  string assignment_id = 3;
+  uint64 assignment_generation = 4;
+  string worker_id = 5;
+  string incarnation = 6;
+  string handover_id = 7;
+  // Stable across replays.
+  string command_id = 8;
+  // Expected immutable definition of the assignment.
+  Definition definition = 9;
+}
+
+enum RetirementState {
+  RETIREMENT_STATE_UNSPECIFIED = 0;
+  // Barrier installed; the run is still stopping.
+  RETIREMENT_STATE_RETIRING = 1;
+  // Barrier installed; no run is left and the last one ended cleanly with
+  // confirmed cleanup and no unresolved external effect.
+  RETIREMENT_STATE_RETIRED = 2;
+  // Barrier installed, but cleanup or an external effect is unresolved.
+  RETIREMENT_STATE_BLOCKED = 3;
+}
+
+message Retirement {
+  string pipeline_id = 1;
+  string assignment_id = 2;
+  uint64 assignment_generation = 3;
+  string handover_id = 4;
+  string command_id = 5;
+  RetirementState state = 6;
+  // Last run under this assignment in this incarnation, if any ran.
+  optional uint64 last_run = 7;
+  bool cleanup_confirmed = 8;
+  optional string unresolved_effects = 9;
+  string detail = 10;
+  int64 recognized_at_ms = 11;
+  optional int64 completed_at_ms = 12;
+}
+
+enum RetireOutcome {
+  RETIRE_OUTCOME_UNSPECIFIED = 0;
+  // New or replayed; see `retirement` for progress.
+  RETIRE_OUTCOME_RECOGNIZED = 1;
+  RETIRE_OUTCOME_WRONG_TARGET = 2;
+  // Another handover already retired it, or the definition differs.
+  RETIRE_OUTCOME_CONFLICT = 3;
+  // Tombstone history is full; restart the worker (new incarnation).
+  RETIRE_OUTCOME_HISTORY_FULL = 4;
+}
+
+message RetireAssignmentResponse {
+  RetireOutcome outcome = 1;
+  string message = 2;
+  string worker_id = 3;
+  string incarnation = 4;
+  optional Retirement retirement = 5;
 }

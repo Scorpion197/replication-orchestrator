@@ -10,10 +10,13 @@ use chrono::Utc;
 use ro_common::PipelineId;
 
 use crate::{
-    Admission, AdmitOutcome, AllocationRejection, AssignRejection, Assignment, AssignmentOrigin,
-    Budgets, Catalog, Created, DesiredState, Dispatch, ExecutionReservation, FailureMarker,
-    IdentityConflict, IntentChange, PipelineDefinition, PipelineRecord, PlaceOutcome, Placement,
-    QueuePosition, Recovery, Resources, SourceReservation, StoreError, WorkerRecord,
+    ActiveHandover, Admission, AdmitOutcome, Advance, AllocationRejection, AssignRejection,
+    Assignment, AssignmentOrigin, Budgets, Catalog, Created, Cutover, DesiredState, Dispatch,
+    ExecutionReservation, FailureMarker, HandoverEvent, HandoverOrigin, HandoverPhase,
+    HandoverRecord, HandoverRejection, HandoverRequest, HistoricalAssignment, IdentityConflict,
+    IntentChange, PipelineDefinition, PipelineRecord, PlaceOutcome, Placement, QueuePosition,
+    Recovery, RecoveryRejection, Resources, SourceReservation, StoreError, TargetHold,
+    TargetReservation, WorkerRecord, handover,
     pg::{assign_outcome, declare_outcome, recovery_outcome, retry_rejection},
 };
 
@@ -29,6 +32,10 @@ struct Inner {
     workers: Mutex<BTreeMap<String, WorkerRecord>>,
     /// Held across every allocation, like the budget row locks in PostgreSQL.
     budgets: Mutex<Budgets>,
+    /// Taken after `budgets` and before `workers` and `rows`.
+    handovers: Mutex<BTreeMap<String, HandoverRecord>>,
+    events: Mutex<Vec<(String, HandoverEvent)>>,
+    history: Mutex<Vec<(PipelineId, HistoricalAssignment)>>,
     queue_seq: AtomicUsize,
     fail_reads: AtomicBool,
     fail_writes: AtomicBool,
@@ -72,6 +79,25 @@ impl MemStore {
 
     fn budgets_guard(&self) -> std::sync::MutexGuard<'_, Budgets> {
         self.inner.budgets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn handovers_guard(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, HandoverRecord>> {
+        self.inner.handovers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn event(&self, id: &str, phase: HandoverPhase, message: &str) {
+        let event = HandoverEvent { at: Utc::now(), phase, message: message.to_owned() };
+        self.inner
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((id.to_owned(), event));
+    }
+
+    fn authorized(&self, worker: &str) -> (Option<String>, bool) {
+        let workers = self.workers_guard();
+        let w = workers.get(worker);
+        (w.map(|w| w.authorized_incarnation.clone()), w.is_some_and(|w| w.maintenance))
     }
 
     fn next_queue(&self) -> QueuePosition {
@@ -137,15 +163,32 @@ fn worker_fits(
         });
     };
     let limit = configured.min(reported);
-    let reserved = rows
+    let executions = rows
         .values()
         .filter(|r| r.execution_reservation.as_ref().is_some_and(|e| e.worker_id == worker))
         .count();
+    let holds = rows
+        .values()
+        .filter_map(|r| r.handover.as_ref().and_then(|h| h.hold.as_ref()))
+        .filter(|h| h.worker_id == worker)
+        .count();
+    let reserved = executions + holds;
     let reserved = u32::try_from(reserved).unwrap_or(u32::MAX);
     if reserved >= limit {
         return Err(AllocationRejection::NoWorkerCapacity { reserved, limit });
     }
     Ok(())
+}
+
+/// Keeps a pipeline's view of its active handover in step with the record.
+fn mirror(rows: &mut BTreeMap<PipelineId, PipelineRecord>, h: &HandoverRecord) {
+    if let Some(record) = rows.get_mut(&h.pipeline_id) {
+        record.handover = (!h.phase.is_terminal()).then(|| ActiveHandover {
+            id: h.id.clone(),
+            phase: h.phase,
+            hold: h.hold.clone(),
+        });
+    }
 }
 
 fn stale(message: &str) -> AllocationRejection {
@@ -199,6 +242,8 @@ impl Catalog for MemStore {
             execution_reservation: None,
             placement: None,
             queue: None,
+            handover: None,
+            dispatch_frozen_by: None,
             created_at: now,
             updated_at: now,
         };
@@ -256,13 +301,17 @@ impl Catalog for MemStore {
     async fn record_failure(
         &self,
         id: &PipelineId,
+        assignment_id: &str,
         marker: &FailureMarker,
     ) -> Result<bool, StoreError> {
         self.inner.failure_writes.fetch_add(1, Ordering::SeqCst);
         self.write()?;
         let mut rows = self.rows();
         let record = rows.get_mut(id).ok_or_else(|| StoreError::NotFound(id.clone()))?;
-        if record.generation != marker.generation || record.desired != DesiredState::Running {
+        if record.generation != marker.generation
+            || record.desired != DesiredState::Running
+            || record.assignment.as_ref().is_none_or(|a| a.assignment_id != assignment_id)
+        {
             return Ok(false);
         }
         if !record.is_blocked() {
@@ -279,10 +328,16 @@ impl Catalog for MemStore {
     ) -> Result<IntentChange, StoreError> {
         self.write()?;
         let budgets = self.budgets_guard();
+        let (_, maintenance) = self.authorized(worker_id);
         let mut rows = self.rows();
         let record = rows.get(id).ok_or_else(|| StoreError::NotFound(id.clone()))?;
         if record.assignment.is_some() || record.desired != DesiredState::Stopped {
             return assign_outcome(record.clone(), worker_id);
+        }
+        if maintenance {
+            return Err(StoreError::AssignRejected(AssignRejection::Allocation(
+                AllocationRejection::Maintenance,
+            )));
         }
         let Some(resources) = record.resources.clone() else {
             return Err(StoreError::AssignRejected(AssignRejection::MissingResources));
@@ -294,6 +349,7 @@ impl Catalog for MemStore {
         record.assignment = Some(Assignment {
             worker_id: worker_id.to_owned(),
             assignment_id: assignment_id.to_owned(),
+            generation: 1,
             assigned_at: now,
             origin: AssignmentOrigin::Manual,
         });
@@ -327,6 +383,7 @@ impl Catalog for MemStore {
             }) && authorized.as_deref() == Some(dispatch.incarnation.as_str())
                 && record.generation == dispatch.generation
                 && record.desired == dispatch.intent
+                && record.dispatch_frozen_by.is_none()
                 && (dispatch.intent == DesiredState::Stopped
                     || record.execution_reservation.as_ref().is_some_and(|e| {
                         e.worker_id == dispatch.worker_id && e.incarnation == dispatch.incarnation
@@ -359,6 +416,9 @@ impl Catalog for MemStore {
                 previous_incarnation: None,
                 recovery_reason: None,
                 recovered_at: None,
+                maintenance: false,
+                maintenance_since: None,
+                maintenance_reason: None,
             })
             .clone())
     }
@@ -373,9 +433,23 @@ impl Catalog for MemStore {
                 w.recovery_reason = Some(r.reason.clone());
                 w.recovered_at = Some(Utc::now());
                 w.authorized_at = Utc::now();
-                for e in self.rows().values_mut().filter_map(|p| p.execution_reservation.as_mut()) {
-                    if e.worker_id == r.worker_id {
+                for p in self.rows().values_mut() {
+                    if let Some(e) = p.execution_reservation.as_mut()
+                        && e.worker_id == r.worker_id
+                    {
                         e.incarnation = r.replacement_incarnation.clone();
+                    }
+                    if let Some(h) = p.handover.as_mut().and_then(|h| h.hold.as_mut())
+                        && h.worker_id == r.worker_id
+                    {
+                        h.incarnation = r.replacement_incarnation.clone();
+                    }
+                }
+                let mut handovers =
+                    self.inner.handovers.lock().unwrap_or_else(PoisonError::into_inner);
+                for h in handovers.values_mut().filter_map(|h| h.hold.as_mut()) {
+                    if h.worker_id == r.worker_id {
+                        h.incarnation = r.replacement_incarnation.clone();
                     }
                 }
                 Ok((w.clone(), true))
@@ -421,12 +495,14 @@ impl Catalog for MemStore {
     async fn place(&self, p: &Placement) -> Result<PlaceOutcome, StoreError> {
         self.write()?;
         let budgets = self.budgets_guard();
-        let authorized =
-            self.workers_guard().get(&p.worker_id).map(|w| w.authorized_incarnation.clone());
+        let (authorized, maintenance) = self.authorized(&p.worker_id);
         let mut rows = self.rows();
         let record =
             rows.get(&p.pipeline_id).ok_or_else(|| StoreError::NotFound(p.pipeline_id.clone()))?;
         let check = || -> Result<Resources, AllocationRejection> {
+            if maintenance {
+                return Err(AllocationRejection::Maintenance);
+            }
             let resources = record
                 .resources
                 .clone()
@@ -459,6 +535,7 @@ impl Catalog for MemStore {
         record.assignment = Some(Assignment {
             worker_id: p.worker_id.clone(),
             assignment_id: p.assignment_id.clone(),
+            generation: 1,
             assigned_at: now,
             origin: AssignmentOrigin::Automatic,
         });
@@ -481,11 +558,15 @@ impl Catalog for MemStore {
     async fn admit(&self, a: &Admission) -> Result<AdmitOutcome, StoreError> {
         self.write()?;
         let budgets = self.budgets_guard();
-        let authorized =
-            self.workers_guard().get(&a.worker_id).map(|w| w.authorized_incarnation.clone());
+        let (authorized, maintenance) = self.authorized(&a.worker_id);
         let mut rows = self.rows();
         let record =
             rows.get(&a.pipeline_id).ok_or_else(|| StoreError::NotFound(a.pipeline_id.clone()))?;
+        if let Some(handover) = &record.dispatch_frozen_by {
+            return Ok(AdmitOutcome::Rejected(stale(&format!(
+                "handover {handover} froze this assignment"
+            ))));
+        }
         let bound = record
             .assignment
             .as_ref()
@@ -506,6 +587,9 @@ impl Catalog for MemStore {
         }
         if authorized.as_deref() != Some(a.incarnation.as_str()) {
             return Ok(AdmitOutcome::Rejected(AllocationRejection::NotAuthorized));
+        }
+        if maintenance {
+            return Ok(AdmitOutcome::Rejected(AllocationRejection::Maintenance));
         }
         let held = record.execution_reservation.is_some();
         if !held && let Err(r) = worker_fits(&budgets, &rows, &a.worker_id, a.reported_limit) {
@@ -531,6 +615,7 @@ impl Catalog for MemStore {
     async fn release_execution(
         &self,
         id: &PipelineId,
+        assignment_id: &str,
         generation: u64,
     ) -> Result<bool, StoreError> {
         self.write()?;
@@ -538,8 +623,388 @@ impl Catalog for MemStore {
         let mut rows = self.rows();
         let record = rows.get_mut(id).ok_or_else(|| StoreError::NotFound(id.clone()))?;
         let safe = record.generation == generation
+            && record.assignment.as_ref().is_some_and(|a| a.assignment_id == assignment_id)
+            && record.dispatch_frozen_by.is_none()
             && (record.desired == DesiredState::Stopped || record.is_blocked());
         Ok(safe && record.execution_reservation.take().is_some())
+    }
+
+    async fn request_handover(
+        &self,
+        r: &HandoverRequest,
+    ) -> Result<(HandoverRecord, bool), StoreError> {
+        self.write()?;
+        let mut handovers = self.handovers_guard();
+        let reject = |r| Err(StoreError::HandoverRejected(r));
+        if let Some(existing) = handovers.values().find(|h| h.request_id == r.request_id) {
+            if existing.request == r.request && existing.pipeline_id == r.pipeline_id {
+                return Ok((existing.clone(), false));
+            }
+            return reject(HandoverRejection::RequestConflict { handover_id: existing.id.clone() });
+        }
+        let mut rows = self.rows();
+        let record =
+            rows.get(&r.pipeline_id).ok_or_else(|| StoreError::NotFound(r.pipeline_id.clone()))?;
+        let Some(a) = record.assignment.clone() else { return reject(HandoverRejection::NotBound) };
+        if a.assignment_id != r.expected_assignment_id
+            || a.generation != r.expected_assignment_generation
+        {
+            return reject(HandoverRejection::Stale {
+                message: format!(
+                    "the current assignment is {} (generation {}); the request expected {} \
+                     (generation {})",
+                    a.assignment_id,
+                    a.generation,
+                    r.expected_assignment_id,
+                    r.expected_assignment_generation
+                ),
+            });
+        }
+        if let Some(active) = &record.handover {
+            return reject(HandoverRejection::ActiveHandover { handover_id: active.id.clone() });
+        }
+        if record.is_blocked() {
+            return reject(HandoverRejection::TerminalFailure);
+        }
+        let Some(incarnation) =
+            self.workers_guard().get(&a.worker_id).map(|w| w.authorized_incarnation.clone())
+        else {
+            return reject(HandoverRejection::Stale {
+                message: format!("origin worker {} was never authorized", a.worker_id),
+            });
+        };
+        let now = Utc::now();
+        let h = HandoverRecord {
+            id: r.handover_id.clone(),
+            pipeline_id: r.pipeline_id.clone(),
+            request_id: r.request_id.clone(),
+            request: r.request.clone(),
+            mode: r.mode,
+            phase: HandoverPhase::WaitingForTarget,
+            revision: 1,
+            reason: r.reason.clone(),
+            origin: HandoverOrigin {
+                worker_id: a.worker_id.clone(),
+                assignment_id: a.assignment_id.clone(),
+                assignment_generation: a.generation,
+                incarnation,
+            },
+            requested_target: r.target.clone(),
+            target_worker_id: None,
+            target_incarnation: None,
+            hold: None,
+            retire_command_id: None,
+            retire_dispatched_at: None,
+            evidence: None,
+            evidence_at: None,
+            new_assignment_id: None,
+            new_assignment_generation: None,
+            blocker: None,
+            blocker_message: None,
+            cutover_at: None,
+            finished_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        mirror(&mut rows, &h);
+        handovers.insert(h.id.clone(), h.clone());
+        drop(rows);
+        self.event(&h.id, h.phase, "handover requested");
+        Ok((h, true))
+    }
+
+    async fn handover(&self, id: &str) -> Result<HandoverRecord, StoreError> {
+        self.read()?;
+        self.handovers_guard()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| StoreError::HandoverNotFound(id.to_owned()))
+    }
+
+    async fn handovers(
+        &self,
+        active_only: bool,
+        limit: usize,
+    ) -> Result<Vec<HandoverRecord>, StoreError> {
+        self.read()?;
+        let mut list: Vec<HandoverRecord> = self
+            .handovers_guard()
+            .values()
+            .filter(|h| !active_only || !h.phase.is_terminal())
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+        list.truncate(limit);
+        Ok(list)
+    }
+
+    async fn handover_events(&self, id: &str) -> Result<Vec<HandoverEvent>, StoreError> {
+        self.read()?;
+        Ok(self
+            .inner
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(h, _)| h == id)
+            .map(|(_, e)| e.clone())
+            .collect())
+    }
+
+    async fn reserve_target(&self, t: &TargetReservation) -> Result<HandoverRecord, StoreError> {
+        self.write()?;
+        let budgets = self.budgets_guard();
+        let mut handovers = self.handovers_guard();
+        let (authorized, maintenance) = self.authorized(&t.worker_id);
+        let mut rows = self.rows();
+        let h = handovers
+            .get(&t.handover_id)
+            .ok_or_else(|| StoreError::HandoverNotFound(t.handover_id.clone()))?;
+        let reject = |r| Err(StoreError::HandoverRejected(r));
+        if h.phase != HandoverPhase::WaitingForTarget {
+            return reject(HandoverRejection::Phase {
+                phase: h.phase,
+                message: "a target is reserved only while waiting for one".into(),
+            });
+        }
+        if h.revision != t.revision {
+            return reject(HandoverRejection::Stale {
+                message: "handover revision is stale".into(),
+            });
+        }
+        let current = rows
+            .get(&h.pipeline_id)
+            .and_then(|r| r.assignment.as_ref())
+            .map(|a| a.assignment_id.clone());
+        if current.as_deref() != Some(h.origin.assignment_id.as_str()) {
+            return reject(HandoverRejection::Stale {
+                message: "the origin assignment changed".into(),
+            });
+        }
+        if t.worker_id == h.origin.worker_id {
+            return reject(HandoverRejection::Stale {
+                message: "the target must differ from the origin worker".into(),
+            });
+        }
+        if authorized.as_deref() != Some(t.incarnation.as_str()) {
+            return reject(HandoverRejection::Allocation(AllocationRejection::NotAuthorized));
+        }
+        if maintenance {
+            return reject(HandoverRejection::Allocation(AllocationRejection::Maintenance));
+        }
+        if let Err(r) = worker_fits(&budgets, &rows, &t.worker_id, t.reported_limit) {
+            return reject(HandoverRejection::Allocation(r));
+        }
+        let mut next = h.clone();
+        let now = Utc::now();
+        next.phase = HandoverPhase::TargetReserved;
+        next.revision += 1;
+        next.target_worker_id = Some(t.worker_id.clone());
+        next.target_incarnation = Some(t.incarnation.clone());
+        next.hold = Some(TargetHold {
+            worker_id: t.worker_id.clone(),
+            incarnation: t.incarnation.clone(),
+            reserved_at: now,
+        });
+        next.blocker = None;
+        next.blocker_message = None;
+        next.updated_at = now;
+        mirror(&mut rows, &next);
+        handovers.insert(next.id.clone(), next.clone());
+        drop(rows);
+        self.event(
+            &next.id,
+            next.phase,
+            &format!("target hold reserved on {}/{}", t.worker_id, t.incarnation),
+        );
+        Ok(next)
+    }
+
+    async fn advance_handover(
+        &self,
+        id: &str,
+        revision: Option<u64>,
+        step: &Advance,
+    ) -> Result<HandoverRecord, StoreError> {
+        self.write()?;
+        let _budgets = self.budgets_guard();
+        let mut handovers = self.handovers_guard();
+        let h = handovers.get(id).ok_or_else(|| StoreError::HandoverNotFound(id.to_owned()))?;
+        let (origin_authorized, _) = self.authorized(&h.origin.worker_id);
+        let mut rows = self.rows();
+        let current_assignment = rows
+            .get(&h.pipeline_id)
+            .and_then(|r| r.assignment.as_ref())
+            .map(|a| a.assignment_id.clone());
+        let ctx = handover::Context { current_assignment, origin_authorized };
+        let next = match handover::advance(h, revision, step, &ctx, Utc::now()) {
+            Ok(Some(next)) => next,
+            Ok(None) => return Ok(h.clone()),
+            Err(r) => return Err(StoreError::HandoverRejected(r)),
+        };
+        if matches!(step, Advance::BeginRetirement { .. } | Advance::FreezeOrigin)
+            && let Some(record) = rows.get_mut(&next.pipeline_id)
+        {
+            record.dispatch_frozen_by = Some(next.id.clone());
+        }
+        mirror(&mut rows, &next);
+        handovers.insert(next.id.clone(), next.clone());
+        drop(rows);
+        self.event(id, next.phase, handover::event_message(step));
+        Ok(next)
+    }
+
+    async fn cutover(&self, c: &Cutover) -> Result<HandoverRecord, StoreError> {
+        self.write()?;
+        let _budgets = self.budgets_guard();
+        let mut handovers = self.handovers_guard();
+        let h = handovers
+            .get(&c.handover_id)
+            .ok_or_else(|| StoreError::HandoverNotFound(c.handover_id.clone()))?
+            .clone();
+        let reject = |r| Err(StoreError::HandoverRejected(r));
+        let Some(target) = h.target_worker_id.clone() else {
+            return Err(StoreError::HandoverNotFound(c.handover_id.clone()));
+        };
+        let (authorized, maintenance) = self.authorized(&target);
+        let mut rows = self.rows();
+        if h.phase != HandoverPhase::OriginSafe {
+            return reject(HandoverRejection::Phase {
+                phase: h.phase,
+                message: "cutover requires accepted origin evidence".into(),
+            });
+        }
+        if h.revision != c.revision {
+            return reject(HandoverRejection::Stale {
+                message: "handover revision is stale".into(),
+            });
+        }
+        let record = rows
+            .get_mut(&h.pipeline_id)
+            .ok_or_else(|| StoreError::NotFound(h.pipeline_id.clone()))?;
+        let Some(old) = record.assignment.clone().filter(|a| {
+            a.assignment_id == h.origin.assignment_id
+                && a.generation == h.origin.assignment_generation
+        }) else {
+            return reject(HandoverRejection::Stale {
+                message: "the origin assignment changed".into(),
+            });
+        };
+        let valid = h.hold.as_ref().is_some_and(|hold| {
+            hold.worker_id == target
+                && hold.incarnation == c.target_incarnation
+                && authorized.as_deref() == Some(c.target_incarnation.as_str())
+        });
+        if !valid {
+            return reject(HandoverRejection::Allocation(AllocationRejection::NotAuthorized));
+        }
+        if maintenance {
+            return reject(HandoverRejection::Allocation(AllocationRejection::Maintenance));
+        }
+        let now = Utc::now();
+        self.inner.history.lock().unwrap_or_else(PoisonError::into_inner).push((
+            h.pipeline_id.clone(),
+            HistoricalAssignment {
+                assignment_id: old.assignment_id.clone(),
+                generation: old.generation,
+                worker_id: old.worker_id.clone(),
+                origin: old.origin.as_str().to_owned(),
+                assigned_at: old.assigned_at,
+                retired_at: now,
+                handover_id: h.id.clone(),
+            },
+        ));
+        let next_gen = old.generation + 1;
+        record.assignment = Some(Assignment {
+            worker_id: target.clone(),
+            assignment_id: c.new_assignment_id.clone(),
+            generation: next_gen,
+            assigned_at: now,
+            origin: AssignmentOrigin::Handover,
+        });
+        record.dispatch_frozen_by = None;
+        record.dispatch = None;
+        let runnable = record.desired == DesiredState::Running && !record.is_blocked();
+        record.execution_reservation = runnable.then(|| ExecutionReservation {
+            worker_id: target.clone(),
+            incarnation: c.target_incarnation.clone(),
+            generation: record.generation,
+            origin: "handover".into(),
+            reserved_at: now,
+        });
+        let mut next = h.clone();
+        next.phase = HandoverPhase::CutoverCommitted;
+        next.revision += 1;
+        next.hold = None;
+        next.new_assignment_id = Some(c.new_assignment_id.clone());
+        next.new_assignment_generation = Some(next_gen);
+        next.target_incarnation = Some(c.target_incarnation.clone());
+        next.cutover_at = Some(now);
+        next.blocker = None;
+        next.blocker_message = None;
+        next.updated_at = now;
+        mirror(&mut rows, &next);
+        handovers.insert(next.id.clone(), next.clone());
+        drop(rows);
+        let message = format!(
+            "cutover: {} retired; {} (generation {next_gen}) on {target}; {}",
+            h.origin.assignment_id,
+            c.new_assignment_id,
+            if runnable { "hold converted to the execution unit" } else { "hold released" }
+        );
+        self.event(&next.id, next.phase, &message);
+        Ok(next)
+    }
+
+    async fn set_handover_blocker(
+        &self,
+        id: &str,
+        blocker: Option<(&str, &str)>,
+    ) -> Result<(), StoreError> {
+        self.write()?;
+        if let Some(h) = self.handovers_guard().get_mut(id)
+            && !h.phase.is_terminal()
+        {
+            h.blocker = blocker.map(|b| b.0.to_owned());
+            h.blocker_message = blocker.map(|b| b.1.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn assignment_history(
+        &self,
+        id: &PipelineId,
+    ) -> Result<Vec<HistoricalAssignment>, StoreError> {
+        self.read()?;
+        Ok(self
+            .inner
+            .history
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(p, _)| p == id)
+            .map(|(_, h)| h.clone())
+            .collect())
+    }
+
+    async fn set_maintenance(
+        &self,
+        worker_id: &str,
+        on: bool,
+        reason: &str,
+    ) -> Result<(WorkerRecord, bool), StoreError> {
+        self.write()?;
+        let mut workers = self.workers_guard();
+        let w = workers
+            .get_mut(worker_id)
+            .ok_or(StoreError::RecoveryRejected(RecoveryRejection::NeverAuthorized))?;
+        let changed = w.maintenance != on;
+        if changed {
+            w.maintenance = on;
+            w.maintenance_since = on.then(Utc::now);
+            w.maintenance_reason = on.then(|| reason.to_owned());
+        }
+        Ok((w.clone(), changed))
     }
 
     async fn ping(&self) -> Result<(), StoreError> {

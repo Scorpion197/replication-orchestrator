@@ -10,7 +10,7 @@ publish.workspace = true
 [features]
 default = ["etl"]
 # Real Supabase ETL + ClickHouse adapter.
-etl = ["dep:etl", "dep:etl-config", "dep:etl-destinations", "dep:rustls", "dep:sqlx", "dep:url"]
+etl = ["dep:clickhouse", "dep:etl", "dep:etl-config", "dep:etl-destinations", "dep:rustls", "dep:sqlx", "dep:url"]
 # Controllable in-process fake runtime for lifecycle tests (M1-FR-12).
 fake = []
 
@@ -21,6 +21,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 
+clickhouse = { version = "0.14", default-features = false, optional = true }
 etl = { workspace = true, optional = true }
 etl-config = { workspace = true, optional = true }
 etl-destinations = { workspace = true, optional = true }

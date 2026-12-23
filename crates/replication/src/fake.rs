@@ -12,6 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{ErrorKind, Phase, ReplicationError, ReplicationRuntime, RunContext};
 
+const QUIESCENT: &str = "fake runtime: nothing outstanding";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OnShutdown {
     #[default]
@@ -39,6 +41,7 @@ enum Command {
     Complete,
     Panic,
     SetOnShutdown(OnShutdown),
+    Unresolved(String),
 }
 
 #[derive(Debug, Default)]
@@ -54,6 +57,8 @@ struct Shared {
     runs: mpsc::UnboundedSender<FakeRun>,
     default: Mutex<Behavior>,
     overrides: Mutex<HashMap<PipelineId, Behavior>>,
+    quiescence: Mutex<HashMap<PipelineId, String>>,
+    probes: AtomicUsize,
     counters: Counters,
 }
 
@@ -86,6 +91,8 @@ impl FakeRuntime {
             runs: tx,
             default: Mutex::new(Behavior::default()),
             overrides: Mutex::new(HashMap::new()),
+            quiescence: Mutex::new(HashMap::new()),
+            probes: AtomicUsize::new(0),
             counters: Counters::default(),
         };
         (Self { shared: Arc::new(shared) }, FakeRuns(rx))
@@ -97,6 +104,19 @@ impl FakeRuntime {
 
     pub fn set_behavior(&self, id: &PipelineId, behavior: Behavior) {
         lock(&self.shared.overrides).insert(id.clone(), behavior);
+    }
+
+    /// Makes `verify_quiescence` fail for this pipeline until cleared.
+    pub fn set_outstanding(&self, id: &PipelineId, reason: Option<&str>) {
+        let mut map = lock(&self.shared.quiescence);
+        match reason {
+            Some(r) => map.insert(id.clone(), r.to_owned()),
+            None => map.remove(id),
+        };
+    }
+
+    pub fn probes(&self) -> usize {
+        self.shared.probes.load(Ordering::SeqCst)
     }
 
     pub fn active(&self) -> usize {
@@ -200,6 +220,7 @@ impl ReplicationRuntime for FakeRuntime {
                         Some(Command::Complete) => return Ok(()),
                         Some(Command::Panic) => panic!("injected fake execution panic"),
                         Some(Command::SetOnShutdown(next)) => on_shutdown = next,
+                        Some(Command::Unresolved(reason)) => ctx.effects.unresolved(reason),
                         None => {
                             if honour {
                                 ctx.shutdown.cancelled().await;
@@ -209,6 +230,20 @@ impl ReplicationRuntime for FakeRuntime {
                         }
                     },
                 }
+            }
+        }
+    }
+
+    fn verify_quiescence(
+        &self,
+        spec: Arc<PipelineSpec>,
+    ) -> impl Future<Output = Result<String, String>> + Send + 'static {
+        let shared = Arc::clone(&self.shared);
+        async move {
+            shared.probes.fetch_add(1, Ordering::SeqCst);
+            match lock(&shared.quiescence).get(&spec.id) {
+                Some(reason) => Err(reason.clone()),
+                None => Ok(QUIESCENT.to_owned()),
             }
         }
     }
@@ -249,6 +284,11 @@ impl FakeRun {
 
     pub fn set_on_shutdown(&self, on_shutdown: OnShutdown) {
         self.send(Command::SetOnShutdown(on_shutdown));
+    }
+
+    /// Marks this run's external effects unresolved when it ends.
+    pub fn leave_unresolved(&self, reason: &str) {
+        self.send(Command::Unresolved(reason.to_owned()));
     }
 
     pub fn shutdown_requested(&self) -> bool {

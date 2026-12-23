@@ -541,6 +541,17 @@ impl Fixture {
         .unwrap()
     }
 
+    /// Current ETL table state of pipeline `i` (`init`, `data_sync`, `ready`, ...).
+    pub async fn table_state(&self, i: usize) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT state::text FROM etl.replication_state WHERE pipeline_id_v2 = $1 AND is_current",
+        )
+        .bind(&self.pipes[i].etl_id)
+        .fetch_optional(&self.state)
+        .await
+        .unwrap()
+    }
+
     pub async fn wait_initial_sync_done(&self, i: usize, deadline: Duration) {
         let etl_id = &self.pipes[i].etl_id;
         let done = wait_until(deadline, || async {
@@ -577,6 +588,38 @@ impl Fixture {
         .fetch_all(self.pool(i))
         .await
         .unwrap()
+    }
+
+    /// Whether any slot of pipeline `i` has an active consumer.
+    pub async fn slot_active(&self, i: usize) -> bool {
+        let pattern = format!("supabase_etl_%{}%", self.pipes[i].etl_id);
+        sqlx::query_scalar(
+            "SELECT count(*) > 0 FROM pg_replication_slots WHERE slot_name LIKE $1 AND active",
+        )
+        .bind(pattern)
+        .fetch_one(self.pool(i))
+        .await
+        .unwrap()
+    }
+
+    /// Queries running on the destination database of pipeline `i`.
+    pub async fn destination_queries(&self, i: usize) -> u64 {
+        let db = &self.pipes[i].ch_db;
+        let sql = format!(
+            "SELECT count() FROM system.processes WHERE query_id != queryID() \
+             AND (current_database = '{db}' OR position(query, '{db}.') > 0)"
+        );
+        self.ch.query(&sql).fetch_one::<u64>().await.unwrap()
+    }
+
+    /// Sacrificial fixture only: drops the inactive apply slot of pipeline `i`.
+    pub async fn drop_apply_slot(&self, i: usize) {
+        let name = format!("supabase_etl_apply_{}", self.pipes[i].etl_id);
+        sqlx::query("SELECT pg_drop_replication_slot($1)")
+            .bind(name)
+            .execute(self.pool(i))
+            .await
+            .unwrap();
     }
 
     pub async fn cleanup(self) {

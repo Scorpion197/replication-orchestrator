@@ -1,7 +1,9 @@
 use std::{any::Any, sync::Arc};
 
 use ro_common::{PipelineId, PipelineSpec, RunId};
-use ro_replication::{ReadySignal, ReplicationError, ReplicationRuntime, RunContext};
+use ro_replication::{
+    EffectsReport, ReadySignal, ReplicationError, ReplicationRuntime, RunContext,
+};
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, warn};
@@ -40,9 +42,10 @@ pub(super) async fn supervise<R: ReplicationRuntime>(
     run_id: RunId,
     spec: Arc<PipelineSpec>,
     token: CancellationToken,
+    effects: EffectsReport,
 ) {
     let (ready, mut ready_rx) = ReadySignal::channel();
-    let ctx = RunContext { run_id, shutdown: token.clone(), ready };
+    let ctx = RunContext { run_id, shutdown: token.clone(), ready, effects };
     let mut handle = tokio::spawn(inner.runtime.run(spec, ctx).in_current_span());
 
     let grace = inner.settings.shutdown.stop_grace_period();

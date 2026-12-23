@@ -1,4 +1,4 @@
-# Guarantees and limitations (Milestones 1-4)
+# Guarantees and limitations (Milestones 1-5)
 
 This lists what the worker and the control plane guarantee, how each
 guarantee is tested, and what is explicitly not guaranteed. A claim belongs
@@ -8,6 +8,71 @@ Test ids: `UT-*` (M2) are in `crates/controller/tests/reconcile.rs`, `DB-01..06`
 in `crates/store/tests/pg.rs`, `DB-07..10` in
 `crates/controller/tests/api_pg.rs`, and `IT-*` (M2) in
 `crates/controller/tests/e2e.rs`. M1 ids refer to `crates/worker/tests`.
+
+## Handover and recovery (M5)
+
+Test ids:
+- `m5_w01`..`m5_w14`: `crates/worker/tests/agent.rs` (retirement, fake runtime).
+- `m5_c*`, `m5_e04`, `m5_e09`, `m5_e12`: `crates/controller/tests/handover.rs` (in-process workers).
+- `m5_c01`..`m5_c22` (pg): `crates/store/tests/pg.rs` (real PostgreSQL).
+- `E01`..`E14`: `crates/controller/tests/e2e_m5.rs` (real controller, workers, ETL and ClickHouse).
+
+The ETL facts these rely on are in [handover-safety.md](handover-safety.md).
+
+### Guaranteed (and tested)
+
+- **One authority.** A pipeline has one current assignment and at most one
+  active handover. A unique index and the request transaction enforce it
+  (`m5_c02`, pg `m5_c02`).
+- **Hold first.** No retirement is sent before a target unit is held. A full
+  or incompatible target leaves the origin running (both `m5_c04` tests).
+- **Holds count.** A hold uses one unit of the target's budget, and the last
+  unit goes to one hold only (`m5_c05`, pg `m5_c05`).
+- **Retirement is permanent.** A recognized retirement refuses every later
+  start for that assignment in that incarnation, at any intent generation
+  (`m5_w03`, `m5_w05` in agent.rs and in handover.rs).
+- **No start before evidence.** The target starts only after a committed
+  cutover. That needs a `Retired` tombstone (cleanup confirmed, nothing
+  unresolved, probe passed) or complete operator evidence (`m5_w07`,
+  `m5_w08`, `m5_c11`, E09/E10).
+- **Frozen origin.** From the retirement dispatch on, nothing is dispatched,
+  admitted or released for the origin assignment (`m5_c07`, `m5_c23`, pg `m5_c14`).
+- **Atomic cutover.** History, new assignment, old unit release, hold
+  conversion and phase change commit together. One source unit before,
+  during and after (`m5_c14`, pg `m5_c14`, pg `m5_c20`).
+- **Old outcomes are history.** A failure or release for an old assignment id
+  changes nothing (`m5_c17`, pg `m5_c14`).
+- **Crash and outage recovery.** A controller restart resumes the same
+  workflow and hold. A store outage sends no retirement and commits no
+  cutover from stale state (`m5_c08`, `m5_c15_c26`, `m5_c16`).
+- **No heartbeat takeover.** Missed polls never create, advance or approve a
+  handover (`m5_c13`, E07).
+- **Same identity.** A moved pipeline keeps its ETL identity and slots, and
+  resumes without a new copy (E01/E02/E12).
+- **Move during initial copy.** The origin is retired while a table is still
+  in `data_sync`. The target re-copies it, keeps the same apply slot, and the
+  destination matches the source (E03). If the origin could not prove it was
+  quiet, the handover would stay in `retiring_origin` and the target would
+  never start; the test accepts either outcome.
+- **No silent reset.** A missing or lost apply slot after sync blocks the
+  start with `missing replication state` (E14).
+- **Independent work.** A blocked handover does not delay other pipelines
+  (`m5_c27`).
+
+### Not guaranteed
+
+- **Fencing.** Nothing in ClickHouse or the state store rejects a write from
+  an old assignment. Safety comes from retirement and quiescence evidence.
+- **Arbitrary crash safety.** Crash recovery relies on the operator's
+  evidence. The controller cannot verify that a process is gone.
+- **No retargeting.** A target outage after retirement strands the workflow
+  until the target is back.
+- **Tombstone bound.** At `max_retired_assignments` the worker refuses new
+  retirements (`HISTORY_FULL`). Restart the worker to reset it.
+- **M3 recovery.** Same-worker recovery still trusts the operator about
+  external effects.
+- **Catch-up.** `completed` means the target reached readiness. It does not
+  mean the destination is caught up.
 
 ## Placement and admission (M4)
 

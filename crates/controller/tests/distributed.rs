@@ -235,6 +235,7 @@ async fn c09_superseded_messages_cannot_override_current_state() {
 
     let record = h.store.get(&id).await.unwrap();
     let stale = ro_protocol::IntentCommand {
+        assignment_generation: 1,
         pipeline_id: id.clone(),
         assignment_id: record.assignment.unwrap().assignment_id,
         worker_id: "worker-a".into(),
@@ -457,6 +458,7 @@ async fn c17_valid_recovery_is_applied_once_and_old_messages_are_rejected() {
     assert_eq!(h.started("worker-a"), 1);
 
     let old_command = ro_protocol::IntentCommand {
+        assignment_generation: 1,
         pipeline_id: id.clone(),
         assignment_id: record.assignment.unwrap().assignment_id,
         worker_id: "worker-a".into(),

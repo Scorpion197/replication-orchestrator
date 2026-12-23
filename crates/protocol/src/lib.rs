@@ -21,6 +21,9 @@ pub mod pb {
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Feature a worker must report before it may be a handover origin.
+pub const FEATURE_RETIREMENT: &str = "retirement/v1";
+
 /// Upper bound for any protocol message, in bytes.
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -50,6 +53,15 @@ pub struct WorkerInfo {
     pub draining: bool,
     pub started_at: SystemTime,
     pub profiles: WorkerProfiles,
+    /// Optional capabilities, e.g. [`FEATURE_RETIREMENT`].
+    pub features: std::collections::BTreeSet<String>,
+    pub max_retired_assignments: usize,
+}
+
+impl WorkerInfo {
+    pub fn supports(&self, feature: &str) -> bool {
+        self.features.contains(feature)
+    }
 }
 
 /// Profile names a worker can resolve. Names only, never secrets.
@@ -84,11 +96,17 @@ pub struct Inventory {
     pub incarnation: String,
     pub sequence: u64,
     pub executions: Vec<Execution>,
+    /// Every retirement this incarnation recognized, oldest first.
+    pub retirements: Vec<Retirement>,
 }
 
 impl Inventory {
     pub fn get(&self, id: &PipelineId) -> Option<&Execution> {
         self.executions.iter().find(|e| &e.pipeline_id == id)
+    }
+
+    pub fn retirement(&self, assignment_id: &str) -> Option<&Retirement> {
+        self.retirements.iter().find(|r| r.assignment_id == assignment_id)
     }
 }
 
@@ -102,6 +120,8 @@ pub struct IntentCommand {
     pub intent: Intent,
     pub command_id: String,
     pub definition: PipelineDefinition,
+    /// Placement revision of `assignment_id`.
+    pub assignment_generation: u64,
 }
 
 impl IntentCommand {
@@ -128,6 +148,8 @@ pub enum ApplyOutcome {
     CleanupUnconfirmed,
     Draining,
     Invalid,
+    /// The assignment was retired in this incarnation and can never run again.
+    AssignmentRetired,
 }
 
 impl fmt::Display for ApplyOutcome {
@@ -144,6 +166,85 @@ pub struct ApplyResult {
     pub incarnation: String,
     pub command_id: String,
     pub execution: Option<Execution>,
+}
+
+/// Permanently retires one assignment in one worker incarnation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetireCommand {
+    pub pipeline_id: PipelineId,
+    pub assignment_id: String,
+    pub assignment_generation: u64,
+    pub worker_id: String,
+    pub incarnation: String,
+    pub handover_id: String,
+    pub command_id: String,
+    pub definition: PipelineDefinition,
+}
+
+impl RetireCommand {
+    pub fn command_id_for(handover_id: &str, assignment_id: &str, incarnation: &str) -> String {
+        format!("retire/{handover_id}/{assignment_id}/{incarnation}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetirementState {
+    /// Barrier installed; the run is still stopping or being verified.
+    Retiring,
+    /// No run left; the last one ended cleanly and the quiescence probe passed.
+    Retired,
+    /// Barrier installed, but cleanup or an external effect is unresolved.
+    Blocked,
+}
+
+impl fmt::Display for RetirementState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Retiring => "retiring",
+            Self::Retired => "retired",
+            Self::Blocked => "blocked",
+        })
+    }
+}
+
+/// A worker's tombstone for one assignment: its barrier and evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retirement {
+    pub pipeline_id: PipelineId,
+    pub assignment_id: String,
+    pub assignment_generation: u64,
+    pub handover_id: String,
+    pub command_id: String,
+    pub state: RetirementState,
+    pub last_run: Option<RunId>,
+    pub cleanup_confirmed: bool,
+    pub unresolved_effects: Option<String>,
+    pub detail: String,
+    pub recognized_at: SystemTime,
+    pub completed_at: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetireOutcome {
+    Recognized,
+    WrongTarget,
+    Conflict,
+    HistoryFull,
+}
+
+impl fmt::Display for RetireOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetireResult {
+    pub outcome: RetireOutcome,
+    pub message: String,
+    pub worker_id: String,
+    pub incarnation: String,
+    pub retirement: Option<Retirement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -171,4 +272,8 @@ pub trait WorkerApi: Clone + Send + Sync + fmt::Debug + 'static {
         &self,
         command: IntentCommand,
     ) -> impl Future<Output = Result<ApplyResult, CallError>> + Send;
+    fn retire(
+        &self,
+        command: RetireCommand,
+    ) -> impl Future<Output = Result<RetireResult, CallError>> + Send;
 }
