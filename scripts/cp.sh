@@ -17,17 +17,24 @@
 #   cp.sh evidence <handover-id> <old-incarnation>   (assisted recovery; asks to confirm)
 #   cp.sh history <name>                (current and retired assignments)
 #   cp.sh drain|undrain <worker> ["<reason>"]
+#   cp.sh controllers                   (replicas, heartbeats, config revisions)
+#   cp.sh outbox [all]                  (pending commands; "all" includes settled)
 #   cp.sh ready
+# Every POST/PUT sends an Idempotency-Key: $KEY if set (to retry the same
+# request), otherwise a fresh one. A replayed answer prints "replayed".
 set -uo pipefail
 BASE=${BASE:-http://127.0.0.1:8080}
 cmd=${1:-status}; name=${2:-}
+KEY=${KEY:-cli-$(date +%s)-$$-$RANDOM}
 
 call() {  # method path [body]
-  if [ -n "${3:-}" ]; then
-    curl -sS -X "$1" "$BASE$2" -H 'Content-Type: application/json' -d "$3" -w '\nHTTP %{http_code}\n'
-  else
-    curl -sS -X "$1" "$BASE$2" -w '\nHTTP %{http_code}\n'
-  fi
+  local args=(-sS -X "$1" "$BASE$2" -w '\nHTTP %{http_code}\n') headers
+  headers=$(mktemp)
+  [ "$1" != "GET" ] && args+=(-H "Idempotency-Key: $KEY")
+  [ -n "${3:-}" ] && args+=(-H 'Content-Type: application/json' -d "$3")
+  curl -D "$headers" "${args[@]}"
+  grep -qi '^idempotent-replayed: true' "$headers" && echo "replayed (key $KEY)"
+  rm -f "$headers"
 }
 
 case "$cmd" in
@@ -38,7 +45,7 @@ case "$cmd" in
     if [ "${3:-}" = "west" ]; then id="west-$name"; key="west_$name"; source=source-west; fi
     # One table per publication: 1 apply + 1 table-sync slot unit.
     body="{\"id\":\"$id\",\"etl_identity\":\"cp_$key\",\"source_profile\":\"$source\",\"publication\":\"${name}_pub\",\"destination_profile\":\"clickhouse-local\",\"destination_namespace\":\"cp_$key\",\"state_profile\":\"$state\",\"tables\":1}"
-    out=$(curl -sS -X POST "$BASE/v1/pipelines" -H 'Content-Type: application/json' -d "$body" -w '\n%{http_code}') || exit 1
+    out=$(curl -sS -X POST "$BASE/v1/pipelines" -H "Idempotency-Key: $KEY" -H 'Content-Type: application/json' -d "$body" -w '\n%{http_code}') || exit 1
     echo "HTTP ${out##*$'\n'}"
     echo "${out%$'\n'*}" | python3 -c '
 import sys, json
@@ -90,6 +97,25 @@ for w in json.load(sys.stdin)["workers"]:
     gen=${3:-$(curl -sS "$BASE/v1/pipelines/$name" | python3 -c 'import sys,json; print(json.load(sys.stdin)["generation"])')}
     call POST "/v1/pipelines/$name/retry" "{\"expected_generation\":$gen}" ;;
   ready) call GET /readyz ;;
+  controllers)
+    curl -sS "$BASE/v1/controllers" | python3 -c '
+import sys, json
+for c in json.load(sys.stdin)["controllers"]:
+    print("%-10s %-34s seen=%6.1fs ago stopped=%-19s config=%s" % (
+        c["replica_id"], c["incarnation"], c["last_seen_age_ms"] / 1000,
+        (c.get("stopped_at") or "-")[:19], c["config_revision"]))
+' ;;
+  outbox)
+    q=""; [ "$name" = "all" ] && q="?all=true"
+    curl -sS "$BASE/v1/outbox$q" | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+print("stats: " + json.dumps(d["stats"]))
+for c in d["commands"]:
+    print("%-8s %-16s gen=%-3s state=%-22s attempt=%-2s escaped=%-5s claimed_by=%s outcome=%s" % (
+        c["kind"], c["pipeline_id"], c["generation"], c["state"], c["attempt"],
+        c["may_have_escaped"], c.get("claimed_by") or "-", c.get("last_outcome") or "-"))
+' ;;
   handover)
     target=${3:-auto}; mode=${4:-planned}
     t=null; [ "$target" != "auto" ] && t="\"$target\""
@@ -162,5 +188,5 @@ for p in d.get("pipelines", [d]):
         p["condition"], p["reason"], p["generation"], units, run))
     if p.get("detail"): print(" " * 11 + "detail: " + " ".join(p["detail"].split())[:200])
 ' ;;
-  *) sed -n '2,21p' "$0"; exit 2 ;;
+  *) sed -n '2,25p' "$0"; exit 2 ;;
 esac

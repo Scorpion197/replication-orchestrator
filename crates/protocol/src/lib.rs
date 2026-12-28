@@ -6,6 +6,7 @@
 mod client;
 mod convert;
 mod server;
+pub mod wire;
 
 use std::{fmt, future::Future, time::SystemTime};
 

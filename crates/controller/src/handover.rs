@@ -12,14 +12,14 @@ use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, stream};
 use ro_common::PipelineId;
 use ro_protocol::{
-    FEATURE_RETIREMENT, Inventory, RetireCommand, RetireOutcome, Retirement, RetirementState,
-    WorkerApi,
+    CallError, FEATURE_RETIREMENT, Inventory, RetireCommand, RetireOutcome, RetireResult,
+    Retirement, RetirementState, WorkerApi, wire,
 };
 use ro_scheduler::{Decision, NoFit, Rejection, Request, SourceSnapshot, WorkerBlocker};
 use ro_store::{
-    Advance, AllocationRejection, Catalog, Cutover, DesiredState, HandoverMode, HandoverPhase,
-    HandoverRecord, HandoverRejection, HandoverRequest, PipelineRecord, StoreError,
-    TargetReservation,
+    Advance, AllocationRejection, Applied, Catalog, CommandKind, Cutover, DesiredState,
+    HandoverMode, HandoverPhase, HandoverRecord, HandoverRejection, HandoverRequest, Mutation,
+    NewCommand, PipelineRecord, StoreError, TargetReservation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,8 +29,8 @@ use tracing::{debug, info, warn};
 use crate::{
     assess::{Condition, ObservedState},
     fleet::{Connectivity, Verification, WorkerState},
-    scheduling,
-    service::{Controller, ServiceError},
+    outbox, scheduling,
+    service::{Controller, ServiceError, unexpected},
 };
 
 const MAX_TEXT: usize = 500;
@@ -422,7 +422,10 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             expected_assignment_generation: body.expected_assignment_generation,
             target: body.target_worker_id,
         };
-        let (h, created) = self.store.request_handover(&request).await?;
+        let (h, created) = match self.commit(Mutation::RequestHandover(request)).await? {
+            Applied::Handover(h, created) => (h, created),
+            other => return Err(unexpected(&other)),
+        };
         if created {
             info!(handover_id = %h.id, pipeline_id = %id, mode = h.mode.as_str(),
                 origin_worker = %h.origin.worker_id, origin_assignment = %h.origin.assignment_id,
@@ -454,7 +457,12 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
 
     pub async fn cancel_handover(&self, id: &str) -> Result<HandoverView, ServiceError> {
         self.accepting()?;
-        let h = self.store.advance_handover(id, None, &Advance::Cancel).await?;
+        let m =
+            Mutation::AdvanceHandover { id: id.to_owned(), revision: None, step: Advance::Cancel };
+        let h = match self.commit(m).await? {
+            Applied::Advanced(h) => h,
+            other => return Err(unexpected(&other)),
+        };
         info!(handover_id = %id, pipeline_id = %h.pipeline_id, "handover cancelled; origin unchanged");
         self.wake();
         Ok(self.handover_view(h, None).await)
@@ -542,10 +550,15 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             "reason": clip(&body.reason),
             "accepted_at": Utc::now(),
         });
-        let h = self
-            .store
-            .advance_handover(id, Some(h.revision), &Advance::AcceptEvidence { evidence })
-            .await?;
+        let m = Mutation::AdvanceHandover {
+            id: id.to_owned(),
+            revision: Some(h.revision),
+            step: Advance::AcceptEvidence { evidence },
+        };
+        let h = match self.commit(m).await? {
+            Applied::Advanced(h) => h,
+            other => return Err(unexpected(&other)),
+        };
         warn!(handover_id = %id, pipeline_id = %h.pipeline_id, origin_worker = %h.origin.worker_id,
             origin_incarnation = %h.origin.incarnation, operator = %clip(&body.operator),
             "operator recovery evidence accepted; origin treated as safe");
@@ -560,7 +573,15 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
         }
         let reason = body.reason.unwrap_or_else(|| "worker drain".into());
         required(&reason, "reason")?;
-        let (_, changed) = self.store.set_maintenance(worker, true, &reason).await?;
+        let m = Mutation::Maintenance {
+            worker_id: worker.to_owned(),
+            on: true,
+            reason: reason.clone(),
+        };
+        let changed = match self.commit(m).await? {
+            Applied::Maintenance(_, changed) => changed,
+            other => return Err(unexpected(&other)),
+        };
         if changed {
             info!(worker_id = %worker, %reason, "worker maintenance started; draining");
             self.wake();
@@ -582,7 +603,15 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
         if self.fleet.get(worker).is_none() {
             return Err(ServiceError::UnknownWorker(worker.to_owned()));
         }
-        let (_, changed) = self.store.set_maintenance(worker, false, "").await?;
+        let m = Mutation::Maintenance {
+            worker_id: worker.to_owned(),
+            on: false,
+            reason: String::new(),
+        };
+        let changed = match self.commit(m).await? {
+            Applied::Maintenance(_, changed) => changed,
+            other => return Err(unexpected(&other)),
+        };
         if changed {
             info!(worker_id = %worker, "worker maintenance ended; active handovers continue");
             self.wake();
@@ -1034,10 +1063,6 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             }
         }
         let Some(command_id) = h.retire_command_id.clone() else { return Ok(()) };
-        if slot.sent_recently(&h.pipeline_id, &command_id, inventory.sequence) {
-            return Ok(());
-        }
-        slot.note_sent(&h.pipeline_id, &command_id, inventory.sequence);
         let command = RetireCommand {
             pipeline_id: h.pipeline_id.clone(),
             assignment_id: h.origin.assignment_id.clone(),
@@ -1048,7 +1073,34 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             command_id: command_id.clone(),
             definition: record.definition.clone(),
         };
-        match slot.call(self.settings.rpc_timeout(), slot.api.retire(command)).await {
+        let new = NewCommand {
+            command_id: command_id.clone(),
+            kind: CommandKind::Retire,
+            pipeline_id: h.pipeline_id.clone(),
+            assignment_id: h.origin.assignment_id.clone(),
+            assignment_generation: h.origin.assignment_generation,
+            worker_id: h.origin.worker_id.clone(),
+            incarnation: h.origin.incarnation.clone(),
+            generation: 0,
+            intent: None,
+            handover_id: Some(h.id.clone()),
+            payload: wire::encode_retire(&command),
+        };
+        let timeout = self.settings.rpc_timeout();
+        let send = |bytes: Vec<u8>| {
+            let slot = Arc::clone(&slot);
+            async move {
+                let command = wire::decode_retire(&bytes).map_err(CallError::Rejected)?;
+                slot.call(timeout, slot.api.retire(command)).await
+            }
+        };
+        let outcome = |r: &RetireResult| r.outcome.to_string();
+        let Some(result) =
+            outbox::deliver(self, &slot, new, inventory.sequence, send, outcome).await
+        else {
+            return Ok(());
+        };
+        match result {
             Ok(result) if result.outcome == RetireOutcome::Recognized => {
                 info!(handover_id = %h.id, pipeline_id = %h.pipeline_id, %command_id,
                     state = %result.retirement.as_ref().map_or("unknown".into(), |r| r.state.to_string()),
@@ -1183,6 +1235,9 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
     /// One coordinator pass: advances every active handover and keeps
     /// draining workers' bindings moving.
     pub async fn handover_pass(&self) -> Result<(), StoreError> {
+        if self.config_blocked() {
+            return Ok(());
+        }
         let records = self.store.list().await?;
         for worker in self.maintenance_set().await? {
             self.drive_drain(&worker, &records).await;

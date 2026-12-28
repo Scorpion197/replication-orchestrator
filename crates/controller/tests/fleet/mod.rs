@@ -154,6 +154,12 @@ impl Remote {
         }
     }
 
+    /// Another network path to the same endpoint, with its own faults: lets
+    /// one controller be cut off from a worker that others still reach.
+    pub fn another_path(&self) -> Self {
+        Self { process: Arc::clone(&self.process), faults: Arc::default() }
+    }
+
     fn agent(&self) -> Agent<FakeRuntime> {
         let process = Arc::clone(&self.process.lock().unwrap());
         process.lock().unwrap().agent.clone()
@@ -166,6 +172,11 @@ impl Remote {
     /// The endpoint is now answered by a different process.
     pub fn replace(&self, process: Process) -> Arc<Mutex<Process>> {
         std::mem::replace(&mut *self.process.lock().unwrap(), Arc::new(Mutex::new(process)))
+    }
+
+    /// Puts an earlier process back behind the endpoint.
+    pub fn put_back(&self, process: Arc<Mutex<Process>>) -> Arc<Mutex<Process>> {
+        std::mem::replace(&mut *self.process.lock().unwrap(), process)
     }
 
     pub fn set_down(&self, down: bool) {
@@ -359,6 +370,19 @@ impl Harness {
         self.store.set_budgets(&self.ctl.placement.budgets);
     }
 
+    /// Another controller replica over the same store, reaching the workers
+    /// through `remotes` (the shared paths when `None`).
+    pub fn peer(&self, remotes: Option<&BTreeMap<String, Remote>>) -> Arc<Ctl> {
+        let mut placement = placement(&self.roster, self.source_budget);
+        placement.scheduler = self.scheduler.clone();
+        build(self.store.clone(), &self.roster, remotes.unwrap_or(&self.remotes), placement)
+    }
+
+    /// Separate network paths to every worker, for one replica.
+    pub fn isolated_paths(&self) -> BTreeMap<String, Remote> {
+        self.remotes.iter().map(|(id, r)| (id.clone(), r.another_path())).collect()
+    }
+
     /// One scheduling pass over unbound running intents.
     pub async fn schedule(&self) -> usize {
         let mut cursor = *self.cursor.lock().unwrap();
@@ -492,7 +516,7 @@ pub fn controller_with<S: ro_store::Catalog>(
     build(store, roster, remotes, placement(roster, 1_000))
 }
 
-fn build<S: ro_store::Catalog>(
+pub fn build<S: ro_store::Catalog>(
     store: S,
     roster: &[RosterEntry],
     remotes: &BTreeMap<String, Remote>,

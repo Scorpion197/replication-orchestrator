@@ -4,7 +4,7 @@ A fault-tolerant control plane for PostgreSQL replication pipelines, built in
 Rust on top of [Supabase ETL](https://github.com/supabase/etl). This is an
 independent project, not Supabase's managed control plane.
 
-**Status: Milestone 5, safe recovery and handover.**
+**Status: Milestone 6, highly available control plane.**
 
 - **M1 (runtime).** A worker embeds Supabase ETL and supervises many
   independent PostgreSQL → ClickHouse pipelines, with local uniqueness,
@@ -23,16 +23,23 @@ independent project, not Supabase's managed control plane.
   break-before-make, with a target hold, an irreversible retirement on the
   origin, verified quiescence, and an atomic cutover. Also assisted crash
   recovery with operator evidence, and worker drain.
+- **M6 (HA control plane).** Several identical `ro-controller` replicas run
+  at once on one PostgreSQL, with no leader. Every worker command goes
+  through a durable outbox with claims and sticky "may have escaped"
+  tracking. Worker observations are shared and ordered. API idempotency keys
+  are global, the configuration revision is adopted explicitly, and any
+  ready replica can serve any request.
 
 Healthy replication never depends on the controller, its database or the
 management network. Nothing moves on a missed heartbeat, and there is no
-fencing (see [the roadmap](docs/milestone5.md#20-roadmap-and-review)).
+fencing (see [the roadmap](docs/milestone6.md#20-roadmap-and-review)).
 
 - [docs/architecture.md](docs/architecture.md): control plane, reconciliation, runtime, concurrency
 - [docs/guarantees.md](docs/guarantees.md): invariants with test evidence, crash windows, limitations
 - [docs/protocol.md](docs/protocol.md): the worker gRPC protocol
 - [docs/handover-safety.md](docs/handover-safety.md): ETL shutdown and recovery investigation, safety contract, M5 §19 answers
-- [docs/decisions.md](docs/decisions.md): design decisions (M5, answers M4 §15, M3 §15, M2 §14, M1 §7)
+- [docs/decisions.md](docs/decisions.md): design decisions (M6 and answers to M6 §19, M5, answers M4 §15, M3 §15, M2 §14, M1 §7)
+- [docs/manual-testing-m6.md](docs/manual-testing-m6.md): step-by-step tests with three controller replicas
 - [docs/manual-testing-m5.md](docs/manual-testing-m5.md): step-by-step handover, recovery and drain tests
 - [docs/manual-testing-m3.md](docs/manual-testing-m3.md): step-by-step tests with two workers
 - [docs/manual-testing.md](docs/manual-testing.md): step-by-step worker (M1) tests
@@ -58,9 +65,11 @@ crates/controller/    ro-controller: API, fleet (pollers), per-worker reconciler
   tests/e2e.rs              M3 E01..E12 (real controller and worker processes, real ETL; #[ignore])
   tests/handover.rs         M5 C02..C27 (in-process workers, no infrastructure)
   tests/e2e_m5.rs           M5 E01..E14 (real ETL handovers; #[ignore])
+  tests/m6.rs               M6 U01..U05, U10..U12, C19, C23, E06, E08 (in-process replicas)
+  tests/e2e_m6.rs           M6 E01..E14 and m01 measurement (three controller processes; #[ignore])
 config/               controller.toml (roster), worker-a.toml, worker-b.toml, demo.toml (M1), local.env.example
 infra/                init SQL for the Compose services, Toxiproxy config
-scripts/              setup / agent / controller / cp (API client) / partition / counts / add-rows / worker / demo / reset
+scripts/              setup / agent / controller / controllers (3 replicas + proxy) / cp (API client) / partition / counts / add-rows / worker / demo / reset
 docker-compose.yml    source, ETL-state and orchestration PostgreSQL, ClickHouse, Toxiproxy
 ```
 
@@ -81,6 +90,41 @@ docker-compose.yml    source, ETL-state and orchestration PostgreSQL, ClickHouse
 The workspace repeats ETL's `[patch.crates-io]` entries for `sqlx-core` and
 `sqlx-postgres`: Cargo only applies patches from the root workspace, so every
 downstream workspace has to repeat them.
+
+## Quick start: three controller replicas (M6)
+
+```sh
+./scripts/setup.sh
+./scripts/agent.sh a          # worker-a
+./scripts/agent.sh b          # worker-b
+./scripts/controllers.sh      # controller-a/b/c on 8081-8083, proxy on 8080
+```
+
+In another terminal:
+
+```sh
+./scripts/cp.sh controllers                  # three replicas, same config revision
+./scripts/cp.sh create orders && ./scripts/cp.sh start orders
+./scripts/cp.sh outbox all                   # the start as one durable command
+BASE=http://127.0.0.1:8082 ./scripts/cp.sh status orders   # same answer from any replica
+```
+
+- Deployment: run N replicas with the same configuration file, each with its own `--replica-id`, behind a load balancer that probes `/readyz`. `ro-controller proxy` is a demo of that.
+- Upgrade from M5: stop the M5 controller, then `ro-controller migrate --config <file>` (or just start the replicas; they migrate). M5 dispatches become possibly escaped commands.
+- A configuration change: restart one replica with `--adopt-config`, then the others with the same file. Until then a replica with another revision is unready and refuses mutations.
+- Every POST and PUT needs an `Idempotency-Key` header (428 without). `cp.sh` adds one; set `KEY=` to retry the same request.
+- Full walkthrough: [docs/manual-testing-m6.md](docs/manual-testing-m6.md). Design: [architecture](docs/architecture.md#highly-available-control-plane-milestone-6), [decisions](docs/decisions.md#decisions-m6), [guarantees](docs/guarantees.md#highly-available-control-plane-m6).
+
+API additions:
+
+| Method and path | Purpose |
+| --- | --- |
+| header `Idempotency-Key` | Required on POST and PUT (1-200 printable ASCII). A committed key answers with the stored response and `idempotent-replayed: true`, through any replica. Same key, other body: 409 `idempotency_key_reused`. |
+| `POST /v1/pipelines/{id}/start`, `/stop` | Optional body `{"expected_generation": N}`; 409 `stale_intent` if the generation moved |
+| `GET /v1/controllers` | Registered replicas, heartbeats, config revisions (diagnostics only) |
+| `GET /v1/outbox?pipeline_id=&all=&limit=` | Outbox counters and commands (pending only unless `all=true`) |
+| `GET /v1/outbox/events?command_id=` | Claims, results and late results of one command |
+| 503 `config_mismatch` | This replica's configuration revision is not the adopted one |
 
 ## Quick start: automatic placement (M4)
 
@@ -179,7 +223,7 @@ Results of those manual fault tests on the reference machine:
 | GET | `/v1/pipelines/{id}/assignments` | 200 | current and retired assignments |
 | POST | `/v1/workers/{id}/drain`, `/undrain` | 202 / 200 | maintenance on/off; drain requests a handover per binding |
 | GET | `/healthz` | 200 | liveness |
-| GET | `/readyz` | 200 / 503 | store reachable, reconciler running, accepting requests |
+| GET | `/readyz` | 200 / 503 | store reachable, configuration adopted, reconciler running, accepting requests; shows `replica_id`, `incarnation`, `config_revision` |
 
 Errors look like `{"error": {"code", "message", "issues"?}}`. Other codes:
 404 `pipeline_not_found`, 503 `store_unavailable` (nothing acknowledged; for
@@ -200,7 +244,9 @@ characters. The destination namespace (ClickHouse database) must already exist.
 ### Controller CLI and configuration
 
 ```text
-ro-controller run --config <file>
+ro-controller run --config <file> [--replica-id <id>] [--listen <addr>] [--adopt-config]
+ro-controller migrate --config <file>
+ro-controller proxy --listen <addr> --backends <addr,addr,...>
 ro-controller validate --config <file>      # also checks referenced env secrets exist
 ro-controller prepare-source --config <file> --admin-user <role> --admin-password-env <VAR>
 ```
@@ -219,6 +265,11 @@ usage/config/startup error, 130 forced by a second signal.
 | `controller.unreachable_after` | 3 | consecutive failed polls before `unreachable` (`suspect` before that) |
 | `controller.rpc_concurrency_per_worker` | 4 | in-flight RPCs per worker |
 | `controller.poll_backoff_initial_ms` / `poll_backoff_max_ms` | 250 / 10000 | poll retry backoff while a worker fails |
+| `controller.replica_id` | `controller` | name in logs and `/v1/controllers`; `--replica-id` overrides it |
+| `controller.claim_ttl_ms` | 10000 | how long a claim blocks other replicas; also the floor of recovery after a sender crash |
+| `controller.heartbeat_interval_ms` | 2000 | replica heartbeat and configuration re-check |
+| `controller.outbox_interval_ms` | 5000 | sweep that supersedes outdated commands |
+| `controller.require_idempotency_key` | true | 428 for POST/PUT without a key |
 | `store.connect_timeout_ms` / `statement_timeout_ms` | 3000 / 3000 | bound every store call; an operation is capped at their sum + 0.5 s |
 | `[[workers]]` | none | the roster: `id` and `endpoint` (`http://host:port`); ids and endpoints must be unique |
 | `pipeline_defaults` | as for M1 | options for pipelines created without `options` |
@@ -312,11 +363,13 @@ cargo test --workspace                     # unit, agent (W*), distributed, plac
 # Database-backed suites, excluded from the default run:
 docker compose up -d --wait
 cargo test -p ro-worker --test etl_integration -- --ignored                 # M1 IT-01..IT-09
-cargo test -p ro-store --test pg -- --ignored                               # DB-01..DB-07, C01, M4 and M5 store tests
-cargo test -p ro-controller --test api_pg -- --ignored                      # DB-08..DB-11
+cargo test -p ro-store --test pg -- --ignored                               # DB-01..DB-07, C01, M4, M5 and M6 store tests
+cargo test -p ro-controller --test api_pg -- --ignored                      # DB-08..DB-11, M6 two-replica API tests
 cargo test -p ro-controller --test e2e -- --ignored --test-threads=2        # M3 E01..E12
 cargo test -p ro-controller --test e2e_m4 -- --ignored --test-threads=2     # M4 E01..E10 (two clusters)
 cargo test -p ro-controller --test e2e_m5 -- --ignored --test-threads=2     # M5 E01..E14 (handover, real ETL)
+cargo test -p ro-controller --test e2e_m6 -- --ignored --test-threads=1     # M6 E01..E14 (three controller processes, RO_FAULT seams)
+cargo test -p ro-controller --test e2e_m6 -- --ignored --nocapture m01      # M6 failover measurement (prints results)
 cargo run --release -p ro-scheduler --example bench                          # policy timings
 ```
 
@@ -335,17 +388,34 @@ the `RO_*_PASSWORD` variables.
 
 Results on the reference machine (observations, not performance claims):
 
-- `cargo test --workspace` passes 159 tests and ignores 55.
+- `cargo test --workspace` passes 169 tests and ignores 78. The M6 replica suite (`m6.rs`, 10 tests) takes about 0.3 s.
 - The handover suite (27 tests) takes about 0.6 s. The agent suite (28 tests, with M5 retirement) takes about 2 s.
 - The placement suite (22 tests) takes about 0.3 s, and the scheduler policy suite (14 tests) is instant.
 - The distributed suite (23 tests) takes about 0.4 s.
-- The store suite passes 23 of 23 in about 4.3 s, and api_pg passes 4 of 4 in about 1.7 s.
+- The store suite passes 34 of 34 in about 4.5 s, and api_pg passes 6 of 6 in about 3 s.
+- The M6 end-to-end suite passes 9 of 9 in about 100 s: E01-E05, E07, E09, E11, E12 and E14 plus the `m01` measurement. E06 and E08 are in `m6.rs`; E10 and E13 are the unchanged M5 tests.
 - The M5 end-to-end suite passes 7 of 7 tests, covering E01-E04, E07, E09, E10 and E12-E14, in about 50 s (real ETL, ClickHouse, killed and partitioned workers).
 - The M4 end-to-end suite passes 5 of 5 in about 26 s, with two source clusters and three workers.
 - The M3 end-to-end suite passes 8 of 8 tests, covering E01-E12, in about 36 s.
   - It spawns real `ro-worker serve` and `ro-controller` processes.
   - It cuts links with an in-test TCP proxy.
 - The M1 integration suite still passes 9 of 9 in about 7 s.
+
+### M6 measurements
+
+- Setup: Apple M1, 8 cores, 16 GB, macOS, Docker Compose stack, debug build.
+- Three replicas behind `ro-controller proxy`, two workers, `claim_ttl_ms = 5000`, `heartbeat_interval_ms = 500`, proxy probe every 500 ms.
+- Test `m01` in `e2e_m6.rs`: a replica accepts a start (202) and is killed with SIGKILL right after; markers are inserted into a healthy pipeline just before. 5 samples per run, two runs:
+
+| Measure | Run 1 median / max | Run 2 median / max |
+| --- | --- | --- |
+| Kill until the proxy accepts the next keyed mutation | 36 / 42 ms | 33 / 39 ms |
+| Kill until the committed start is observed running | 537 / 744 ms | 662 / 747 ms |
+| Healthy pipeline: marker insert until in ClickHouse | 554 / 763 ms | 689 / 781 ms |
+
+- The healthy pipeline kept the same run in every sample: a controller loss does not interrupt replication.
+- These kills land after the start was already delivered or before it was claimed. A kill while holding a claim (`e03`, `e04`) waits for the claim to expire: about `claim_ttl_ms` plus one poll. With the default 10 s, plan for that.
+- Small samples on one laptop. They show behavior, not a service level. The database and the proxy are single points of failure.
 
 ## Resetting
 
@@ -360,8 +430,9 @@ keeps volumes, slots and ETL state, so the next start resumes.
 
 Full list in [docs/guarantees.md](docs/guarantees.md#known-limitations).
 
-- **Single controller, explicit moves only.**
-  - Run one `ro-controller`.
+- **One shared database.** Any number of controller replicas may run, but the orchestration PostgreSQL is a single point of failure for management (not for replication). The demo proxy is one process too.
+- **Recovery after a sender crash waits for its claim** (`claim_ttl_ms`, 10 s by default) plus a fresh worker poll.
+- **Explicit moves only.**
   - A binding changes only by an explicit handover, never by a missed heartbeat.
   - A handover stops the pipeline before it starts elsewhere: expect a short interruption.
   - Slot budgets are logical quotas from configuration. They are not observed slots.

@@ -1,4 +1,8 @@
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use ro_common::{EtlPipelineId, PipelineId, RuntimeOptions, Secret};
 use serde::Deserialize;
@@ -16,8 +20,17 @@ use crate::{
     HandoverPhase, HandoverRecord, HandoverRejection, HandoverRequest, HistoricalAssignment,
     IdentityConflict, IntentChange, PipelineDefinition, PipelineRecord, PlaceOutcome, Placement,
     QueuePosition, Recovery, RecoveryRejection, Resources, RetryRejection, SourceReservation,
-    StoreError, TargetHold, TargetReservation, WorkerRecord, handover,
+    StoreError, TargetHold, TargetReservation, WorkerRecord,
 };
+use crate::{
+    Applied, AttemptResult, Claim, ClaimOutcome, CommandEvent, CommandRecord, ConfigAdoption,
+    ConfigOutcome, ControllerBoot, ControllerRecord, Keyed, Mutation, NewCommand,
+    ObservationOutcome, ObservationReport, OutboxStats, RequestKey, SharedObservation,
+    StoredResponse,
+};
+
+mod coord;
+mod ops;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -92,7 +105,24 @@ const JOIN: &str = "LEFT JOIN dispatches d ON d.pipeline_id = p.id \
     LEFT JOIN target_holds th ON th.handover_id = h.id";
 
 const WORKER_COLUMNS: &str = "id, authorized_incarnation, authorized_at, previous_incarnation, \
-    recovery_reason, recovered_at, maintenance, maintenance_since, maintenance_reason";
+    recovery_reason, recovered_at, maintenance, maintenance_since, maintenance_reason, \
+    blocked_incarnation, blocked_at";
+
+static TX_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Transactions retried after a serialization failure, deadlock or lost
+/// unique-key race, since process start.
+pub fn transaction_retries() -> u64 {
+    TX_RETRIES.load(Ordering::Relaxed)
+}
+
+/// Bounded jitter without a random source.
+fn jitter(attempt: u32) -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    Duration::from_millis(u64::from(10 * attempt + nanos % 40))
+}
 
 const HANDOVER_COLUMNS: &str = "h.*, th.worker_id AS th_worker, th.incarnation AS th_incarnation, \
     th.reserved_at AS th_at";
@@ -141,6 +171,61 @@ impl PgStore {
             Ok(result) => result.map_err(map_err),
             Err(_) => Err(StoreError::Unavailable("operation timed out; outcome unknown".into())),
         }
+    }
+
+    /// Runs a whole transaction, retrying it with fresh inputs after a
+    /// serialization failure or deadlock (up to 3 times) or a lost unique-key
+    /// race (once). `make` must start a new transaction each time; nothing
+    /// external happens inside it.
+    async fn retrying<T, F, Fut>(&self, make: F) -> Result<T, StoreError>
+    where
+        F: Fn() -> Fut + Send,
+        Fut: Future<Output = Result<T, sqlx::Error>> + Send,
+    {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let err = match tokio::time::timeout(self.op_timeout, make()).await {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(err)) => err,
+                Err(_) => {
+                    return Err(StoreError::Unavailable(
+                        "operation timed out; outcome unknown".into(),
+                    ));
+                }
+            };
+            let code = match &err {
+                sqlx::Error::Database(db) => db.code().map(|c| c.into_owned()),
+                _ => None,
+            };
+            let retry = match code.as_deref() {
+                Some("40001" | "40P01") => attempt < 4,
+                Some("23505") => attempt < 2,
+                _ => false,
+            };
+            if !retry {
+                return Err(map_err(err));
+            }
+            TX_RETRIES.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(
+                code = code.as_deref().unwrap_or_default(),
+                attempt,
+                "transaction conflict; retrying the whole transaction"
+            );
+            tokio::time::sleep(jitter(attempt)).await;
+        }
+    }
+
+    async fn run_mutation(&self, mutation: &Mutation) -> Result<Applied, StoreError> {
+        let work = || async move {
+            let mut tx = self.pool.begin().await?;
+            let result = ops::apply_in(&mut tx, mutation).await?;
+            if result.is_ok() {
+                tx.commit().await?;
+            }
+            Ok(result)
+        };
+        self.retrying(work).await?
     }
 
     async fn fetch_optional(&self, id: &PipelineId) -> Result<Option<PipelineRecord>, StoreError> {
@@ -272,6 +357,60 @@ async fn worker_budget(tx: &mut Tx<'_>, worker: &str) -> Result<Option<(i32, i64
     .fetch_one(&mut **tx)
     .await?;
     Ok(Some((limit, reserved)))
+}
+
+/// Makes the budget rows match `budgets`, inside the caller's transaction.
+async fn sync_budgets_in(tx: &mut Tx<'_>, budgets: &Budgets) -> Result<(), sqlx::Error> {
+    let clusters: Vec<&String> = budgets.sources.keys().collect();
+    sqlx::query("DELETE FROM source_budgets WHERE NOT (cluster_id = ANY($1))")
+        .bind(&clusters)
+        .execute(&mut **tx)
+        .await?;
+    for (cluster, budget) in &budgets.sources {
+        sqlx::query(
+            "INSERT INTO source_budgets (cluster_id, managed_slot_budget, revision) \
+             VALUES ($1, $2, $3) ON CONFLICT (cluster_id) DO UPDATE SET \
+             managed_slot_budget = EXCLUDED.managed_slot_budget, \
+             revision = EXCLUDED.revision, updated_at = now()",
+        )
+        .bind(cluster)
+        .bind(sql_units(*budget))
+        .bind(&budgets.revision)
+        .execute(&mut **tx)
+        .await?;
+    }
+    let workers: Vec<&String> = budgets.workers.keys().collect();
+    sqlx::query("DELETE FROM worker_budgets WHERE NOT (worker_id = ANY($1))")
+        .bind(&workers)
+        .execute(&mut **tx)
+        .await?;
+    for (worker, limit) in &budgets.workers {
+        sqlx::query(
+            "INSERT INTO worker_budgets (worker_id, execution_limit, revision) \
+             VALUES ($1, $2, $3) ON CONFLICT (worker_id) DO UPDATE SET \
+             execution_limit = EXCLUDED.execution_limit, \
+             revision = EXCLUDED.revision, updated_at = now()",
+        )
+        .bind(worker)
+        .bind(sql_units(*limit))
+        .bind(&budgets.revision)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// A decision computed with another configuration revision than the adopted
+/// one is stale. Without an adopted configuration nothing is checked.
+async fn stale_config(
+    tx: &mut Tx<'_>,
+    revision: &str,
+) -> Result<Option<AllocationRejection>, sqlx::Error> {
+    let adopted: Option<String> =
+        sqlx::query_scalar("SELECT revision FROM control_config").fetch_optional(&mut **tx).await?;
+    Ok(adopted.filter(|a| a != revision).map(|a| {
+        stale(&format!("configuration revision {revision} is not the adopted revision {a}"))
+    }))
 }
 
 /// `true` if the worker is under controller-side maintenance.
@@ -476,43 +615,9 @@ impl Catalog for PgStore {
         definition: PipelineDefinition,
         resources: Option<Resources>,
     ) -> Result<Created, StoreError> {
-        let d = &definition;
-        let r = resources.as_ref();
-        let sql = format!(
-            "WITH p AS (INSERT INTO pipelines (id, etl_pipeline_id, publication, source_profile, \
-             source_scope, state_profile, state_scope, destination_profile, destination_scope, \
-             destination_namespace, options, source_cluster_id, slot_demand, slot_demand_basis) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *) \
-             SELECT {COLUMNS} FROM p {JOIN}"
-        );
-        let insert = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(d.id.as_str())
-            .bind(d.etl_pipeline_id.as_str())
-            .bind(&d.publication)
-            .bind(&d.source_profile)
-            .bind(&d.source_scope)
-            .bind(&d.state_profile)
-            .bind(&d.state_scope)
-            .bind(&d.destination_profile)
-            .bind(&d.destination_scope)
-            .bind(&d.destination_namespace)
-            .bind(Json(&d.options))
-            .bind(r.map(|r| r.source_cluster_id.clone()))
-            .bind(r.map(|r| sql_units(r.slot_demand)))
-            .bind(r.map(|r| r.basis.clone()))
-            .fetch_one(&self.pool);
-        match self.bounded(insert).await {
-            Ok(row) => Ok(Created::New(decode(&row)?)),
-            Err(StoreError::Conflict(conflict)) => match self.fetch_optional(&d.id).await? {
-                Some(existing)
-                    if existing.definition == definition && existing.resources == resources =>
-                {
-                    Ok(Created::Existing(existing))
-                }
-                Some(_) => Err(StoreError::Conflict(IdentityConflict::Id)),
-                None => Err(StoreError::Conflict(conflict)),
-            },
-            Err(err) => Err(err),
+        match self.run_mutation(&Mutation::Create { definition, resources }).await? {
+            Applied::Created(c) => Ok(c),
+            other => Err(ops::unexpected(&other)),
         }
     }
 
@@ -532,21 +637,16 @@ impl Catalog for PgStore {
         id: &PipelineId,
         desired: DesiredState,
     ) -> Result<IntentChange, StoreError> {
-        let sql = format!(
-            "WITH p AS (UPDATE pipelines SET desired_state = $2, generation = generation + 1, \
-             updated_at = now(), \
-             queue_seq = CASE WHEN $2 = 'running' THEN nextval('pipeline_queue_seq') ELSE queue_seq END, \
-             queued_at = CASE WHEN $2 = 'running' THEN now() ELSE queued_at END \
-             WHERE id = $1 AND desired_state <> $2 RETURNING *) \
-             SELECT {COLUMNS} FROM p {JOIN}"
-        );
-        let update = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(id.as_str())
-            .bind(desired.as_str())
-            .fetch_optional(&self.pool);
-        match self.bounded(update).await? {
-            Some(row) => Ok(IntentChange { record: decode(&row)?, changed: true }),
-            None => Ok(IntentChange { record: self.get(id).await?, changed: false }),
+        match self
+            .run_mutation(&Mutation::SetDesired {
+                id: id.clone(),
+                desired,
+                expected_generation: None,
+            })
+            .await?
+        {
+            Applied::Intent(c) => Ok(c),
+            other => Err(ops::unexpected(&other)),
         }
     }
 
@@ -555,23 +655,10 @@ impl Catalog for PgStore {
         id: &PipelineId,
         expected_generation: u64,
     ) -> Result<PipelineRecord, StoreError> {
-        let expected = i64::try_from(expected_generation)
-            .map_err(|_| StoreError::RetryRejected(RetryRejection::NotBlocked))?;
-        let sql = format!(
-            "WITH p AS (UPDATE pipelines SET generation = generation + 1, updated_at = now(), \
-             queue_seq = nextval('pipeline_queue_seq'), queued_at = now() \
-             WHERE id = $1 AND generation = $2 AND desired_state = 'running' \
-             AND failure_generation = $2 RETURNING *) SELECT {COLUMNS} FROM p {JOIN}"
-        );
-        let update = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(id.as_str())
-            .bind(expected)
-            .fetch_optional(&self.pool);
-        if let Some(row) = self.bounded(update).await? {
-            return decode(&row);
+        match self.run_mutation(&Mutation::Retry { id: id.clone(), expected_generation }).await? {
+            Applied::Retried(r) => Ok(r),
+            other => Err(ops::unexpected(&other)),
         }
-        let current = self.get(id).await?;
-        Err(StoreError::RetryRejected(retry_rejection(&current, expected_generation)))
     }
 
     async fn record_failure(
@@ -611,64 +698,14 @@ impl Catalog for PgStore {
         worker_id: &str,
         assignment_id: &str,
     ) -> Result<IntentChange, StoreError> {
-        let work = async {
-            let mut tx = self.pool.begin().await?;
-            // Cluster first, to keep the lock order source -> worker -> pipeline.
-            let cluster: Option<Option<String>> =
-                sqlx::query_scalar("SELECT source_cluster_id FROM pipelines WHERE id = $1")
-                    .bind(id.as_str())
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            let budget = match cluster.flatten() {
-                Some(c) => Some((c.clone(), source_budget(&mut tx, &c).await?)),
-                None => None,
-            };
-            let Some(row) = lock_pipeline(&mut tx, id.as_str()).await? else {
-                return Ok(Err(None));
-            };
-            let bound: Option<String> = row.try_get("worker_id")?;
-            let desired: String = row.try_get("desired_state")?;
-            let demand: Option<i32> = row.try_get("slot_demand")?;
-            if bound.is_some() || desired != "stopped" {
-                return Ok(Err(None));
-            }
-            let (Some((cluster, budget)), Some(demand)) = (budget, demand) else {
-                return Ok(Err(Some(AssignRejection::MissingResources)));
-            };
-            if let Err(r) = source_fits(&cluster, budget, demand) {
-                return Ok(Err(Some(AssignRejection::Allocation(r))));
-            }
-            if in_maintenance(&mut tx, worker_id).await? {
-                return Ok(Err(Some(AssignRejection::Allocation(
-                    AllocationRejection::Maintenance,
-                ))));
-            }
-            sqlx::query(
-                "UPDATE pipelines SET worker_id = $2, assignment_id = $3, assigned_at = now(), \
-                 assignment_origin = 'manual', assignment_generation = 1 WHERE id = $1",
-            )
-            .bind(id.as_str())
-            .bind(worker_id)
-            .bind(assignment_id)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "INSERT INTO source_reservations (pipeline_id, source_cluster_id, slot_demand) \
-                 VALUES ($1, $2, $3)",
-            )
-            .bind(id.as_str())
-            .bind(&cluster)
-            .bind(demand)
-            .execute(&mut *tx)
-            .await?;
-            let row = fetch_in(&mut tx, id.as_str()).await?;
-            tx.commit().await?;
-            Ok(Ok(row))
+        let m = Mutation::Assign {
+            id: id.clone(),
+            worker_id: worker_id.to_owned(),
+            assignment_id: assignment_id.to_owned(),
         };
-        match self.bounded(work).await? {
-            Ok(Some(row)) => Ok(IntentChange { record: decode(&row)?, changed: true }),
-            Ok(None) | Err(None) => assign_outcome(self.get(id).await?, worker_id),
-            Err(Some(rejection)) => Err(StoreError::AssignRejected(rejection)),
+        match self.run_mutation(&m).await? {
+            Applied::Assigned(c) => Ok(c),
+            other => Err(ops::unexpected(&other)),
         }
     }
 
@@ -685,7 +722,8 @@ impl Catalog for PgStore {
              SELECT p.id, p.worker_id, w.authorized_incarnation, p.generation, p.desired_state, $6 \
              FROM pipelines p JOIN workers w ON w.id = p.worker_id \
              WHERE p.id = $1 AND p.assignment_id = $2 AND p.worker_id = $3 \
-             AND w.authorized_incarnation = $4 AND p.generation = $5 AND p.desired_state = $7 \
+             AND w.authorized_incarnation = $4 AND w.blocked_incarnation IS NULL \
+             AND p.generation = $5 AND p.desired_state = $7 \
              AND p.dispatch_frozen_by IS NULL \
              AND ($7 = 'stopped' OR EXISTS (SELECT 1 FROM execution_reservations er \
                   WHERE er.pipeline_id = p.id AND er.worker_id = p.worker_id \
@@ -737,45 +775,10 @@ impl Catalog for PgStore {
     }
 
     async fn recover_worker(&self, r: &Recovery) -> Result<(WorkerRecord, bool), StoreError> {
-        let sql = format!(
-            "UPDATE workers SET authorized_incarnation = $3, previous_incarnation = $2, \
-             recovery_reason = $4, recovered_at = now(), authorized_at = now() \
-             WHERE id = $1 AND authorized_incarnation = $2 RETURNING {WORKER_COLUMNS}"
-        );
-        let work = async {
-            let mut tx = self.pool.begin().await?;
-            let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(&r.worker_id)
-                .bind(&r.expected_incarnation)
-                .bind(&r.replacement_incarnation)
-                .bind(&r.reason)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if row.is_some() {
-                // The old process is verified gone: its units carry over, one
-                // per binding, never alongside a second one.
-                sqlx::query(
-                    "UPDATE execution_reservations SET incarnation = $2 WHERE worker_id = $1",
-                )
-                .bind(&r.worker_id)
-                .bind(&r.replacement_incarnation)
-                .execute(&mut *tx)
-                .await?;
-                // Holds are revalidated by the same explicit recovery.
-                sqlx::query("UPDATE target_holds SET incarnation = $2 WHERE worker_id = $1")
-                    .bind(&r.worker_id)
-                    .bind(&r.replacement_incarnation)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            tx.commit().await?;
-            Ok(row)
-        };
-        if let Some(row) = self.bounded(work).await? {
-            return Ok((decode_worker(&row)?, true));
+        match self.run_mutation(&Mutation::Recover(r.clone())).await? {
+            Applied::Recovered(w, c) => Ok((w, c)),
+            other => Err(ops::unexpected(&other)),
         }
-        let current = self.workers().await?.into_iter().find(|w| w.id == r.worker_id);
-        recovery_outcome(current, r)
     }
 
     async fn declare_resources(
@@ -783,81 +786,20 @@ impl Catalog for PgStore {
         id: &PipelineId,
         resources: &Resources,
     ) -> Result<IntentChange, StoreError> {
-        let work = async {
-            let mut tx = self.pool.begin().await?;
-            let updated = sqlx::query(
-                "UPDATE pipelines SET source_cluster_id = $2, slot_demand = $3, \
-                 slot_demand_basis = $4 WHERE id = $1 AND source_cluster_id IS NULL",
-            )
-            .bind(id.as_str())
-            .bind(&resources.source_cluster_id)
-            .bind(sql_units(resources.slot_demand))
-            .bind(&resources.basis)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-                == 1;
-            if updated {
-                sqlx::query(
-                    "INSERT INTO source_reservations (pipeline_id, source_cluster_id, slot_demand) \
-                     SELECT id, source_cluster_id, slot_demand FROM pipelines \
-                     WHERE id = $1 AND worker_id IS NOT NULL ON CONFLICT DO NOTHING",
-                )
-                .bind(id.as_str())
-                .execute(&mut *tx)
-                .await?;
-            }
-            let row = fetch_in(&mut tx, id.as_str()).await?;
-            tx.commit().await?;
-            Ok((updated, row))
-        };
-        let (updated, row) = self.bounded(work).await?;
-        let record = decode(&row.ok_or_else(|| StoreError::NotFound(id.clone()))?)?;
-        declare_outcome(record, resources, updated)
+        let m = Mutation::Declare { id: id.clone(), resources: resources.clone() };
+        match self.run_mutation(&m).await? {
+            Applied::Declared(c) => Ok(c),
+            other => Err(ops::unexpected(&other)),
+        }
     }
 
     async fn sync_budgets(&self, budgets: &Budgets) -> Result<(), StoreError> {
-        let work = async {
+        let work = || async move {
             let mut tx = self.pool.begin().await?;
-            let clusters: Vec<&String> = budgets.sources.keys().collect();
-            sqlx::query("DELETE FROM source_budgets WHERE NOT (cluster_id = ANY($1))")
-                .bind(&clusters)
-                .execute(&mut *tx)
-                .await?;
-            for (cluster, budget) in &budgets.sources {
-                sqlx::query(
-                    "INSERT INTO source_budgets (cluster_id, managed_slot_budget, revision) \
-                     VALUES ($1, $2, $3) ON CONFLICT (cluster_id) DO UPDATE SET \
-                     managed_slot_budget = EXCLUDED.managed_slot_budget, \
-                     revision = EXCLUDED.revision, updated_at = now()",
-                )
-                .bind(cluster)
-                .bind(sql_units(*budget))
-                .bind(&budgets.revision)
-                .execute(&mut *tx)
-                .await?;
-            }
-            let workers: Vec<&String> = budgets.workers.keys().collect();
-            sqlx::query("DELETE FROM worker_budgets WHERE NOT (worker_id = ANY($1))")
-                .bind(&workers)
-                .execute(&mut *tx)
-                .await?;
-            for (worker, limit) in &budgets.workers {
-                sqlx::query(
-                    "INSERT INTO worker_budgets (worker_id, execution_limit, revision) \
-                     VALUES ($1, $2, $3) ON CONFLICT (worker_id) DO UPDATE SET \
-                     execution_limit = EXCLUDED.execution_limit, \
-                     revision = EXCLUDED.revision, updated_at = now()",
-                )
-                .bind(worker)
-                .bind(sql_units(*limit))
-                .bind(&budgets.revision)
-                .execute(&mut *tx)
-                .await?;
-            }
+            sync_budgets_in(&mut tx, budgets).await?;
             tx.commit().await
         };
-        self.bounded(work).await
+        self.retrying(work).await
     }
 
     async fn budgets(&self) -> Result<Budgets, StoreError> {
@@ -893,7 +835,7 @@ impl Catalog for PgStore {
 
     async fn place(&self, p: &Placement) -> Result<PlaceOutcome, StoreError> {
         let id = p.pipeline_id.as_str();
-        let work = async {
+        let work = || async move {
             let mut tx = self.pool.begin().await?;
             let cluster: Option<Option<String>> =
                 sqlx::query_scalar("SELECT source_cluster_id FROM pipelines WHERE id = $1")
@@ -905,6 +847,9 @@ impl Catalog for PgStore {
             };
             let source = source_budget(&mut tx, &cluster).await?;
             let worker = worker_budget(&mut tx, &p.worker_id).await?;
+            if let Some(r) = stale_config(&mut tx, &p.config_revision).await? {
+                return Ok(Err(r));
+            }
             let Some(row) = lock_pipeline(&mut tx, id).await? else {
                 return Ok(Err(stale("pipeline deleted")));
             };
@@ -926,11 +871,13 @@ impl Catalog for PgStore {
             if current.as_deref() != Some(cluster.as_str()) {
                 return Ok(Err(stale("resource declaration changed")));
             }
-            let authorized: Option<String> =
-                sqlx::query_scalar("SELECT authorized_incarnation FROM workers WHERE id = $1")
-                    .bind(&p.worker_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let authorized: Option<String> = sqlx::query_scalar(
+                "SELECT authorized_incarnation FROM workers WHERE id = $1 \
+                     AND blocked_incarnation IS NULL",
+            )
+            .bind(&p.worker_id)
+            .fetch_optional(&mut *tx)
+            .await?;
             if authorized.as_deref() != Some(p.incarnation.as_str()) {
                 return Ok(Err(AllocationRejection::NotAuthorized));
             }
@@ -977,7 +924,7 @@ impl Catalog for PgStore {
             tx.commit().await?;
             Ok(Ok(row))
         };
-        match self.bounded(work).await? {
+        match self.retrying(work).await? {
             Ok(Some(row)) => Ok(PlaceOutcome::Placed(Box::new(decode(&row)?))),
             Ok(None) => Err(StoreError::NotFound(p.pipeline_id.clone())),
             Err(rejection) => Ok(PlaceOutcome::Rejected(rejection)),
@@ -986,9 +933,12 @@ impl Catalog for PgStore {
 
     async fn admit(&self, a: &Admission) -> Result<AdmitOutcome, StoreError> {
         let id = a.pipeline_id.as_str();
-        let work = async {
+        let work = || async move {
             let mut tx = self.pool.begin().await?;
             let worker = worker_budget(&mut tx, &a.worker_id).await?;
+            if let Some(r) = stale_config(&mut tx, &a.config_revision).await? {
+                return Ok(AdmitOutcome::Rejected(r));
+            }
             let Some(row) = lock_pipeline(&mut tx, id).await? else {
                 return Ok(AdmitOutcome::Rejected(stale("pipeline deleted")));
             };
@@ -1026,11 +976,13 @@ impl Catalog for PgStore {
                         .into(),
                 }));
             }
-            let authorized: Option<String> =
-                sqlx::query_scalar("SELECT authorized_incarnation FROM workers WHERE id = $1")
-                    .bind(&a.worker_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let authorized: Option<String> = sqlx::query_scalar(
+                "SELECT authorized_incarnation FROM workers WHERE id = $1 \
+                     AND blocked_incarnation IS NULL",
+            )
+            .bind(&a.worker_id)
+            .fetch_optional(&mut *tx)
+            .await?;
             if authorized.as_deref() != Some(a.incarnation.as_str()) {
                 return Ok(AdmitOutcome::Rejected(AllocationRejection::NotAuthorized));
             }
@@ -1068,7 +1020,7 @@ impl Catalog for PgStore {
             tx.commit().await?;
             Ok(AdmitOutcome::Reserved)
         };
-        self.bounded(work).await
+        self.retrying(work).await
     }
 
     async fn release_execution(
@@ -1094,110 +1046,9 @@ impl Catalog for PgStore {
         &self,
         r: &HandoverRequest,
     ) -> Result<(HandoverRecord, bool), StoreError> {
-        let id = r.pipeline_id.as_str();
-        let work = async {
-            let mut tx = self.pool.begin().await?;
-            let Some(row) = lock_pipeline(&mut tx, id).await? else {
-                return Ok(Err(None));
-            };
-            if let Some(existing) = handover_by_request(&mut tx, &r.request_id).await? {
-                let replay = existing.request == r.request && existing.pipeline_id == r.pipeline_id;
-                return Ok(if replay {
-                    Ok((existing, false))
-                } else {
-                    Err(Some(HandoverRejection::RequestConflict { handover_id: existing.id }))
-                });
-            }
-            let worker: Option<String> = row.try_get("worker_id")?;
-            let assignment: Option<String> = row.try_get("assignment_id")?;
-            let agen: Option<i64> = row.try_get("assignment_generation")?;
-            let desired: String = row.try_get("desired_state")?;
-            let current_gen: i64 = row.try_get("generation")?;
-            let failed: Option<i64> = row.try_get("failure_generation")?;
-            let (Some(worker), Some(assignment), Some(agen)) = (worker, assignment, agen) else {
-                return Ok(Err(Some(HandoverRejection::NotBound)));
-            };
-            if assignment != r.expected_assignment_id
-                || agen != sql_generation(r.expected_assignment_generation)
-            {
-                return Ok(Err(Some(HandoverRejection::Stale {
-                    message: format!(
-                        "the current assignment is {assignment} (generation {agen}); \
-                         the request expected {} (generation {})",
-                        r.expected_assignment_id, r.expected_assignment_generation
-                    ),
-                })));
-            }
-            let active: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM handovers WHERE pipeline_id = $1 \
-                 AND phase NOT IN ('completed', 'cancelled')",
-            )
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some(handover_id) = active {
-                return Ok(Err(Some(HandoverRejection::ActiveHandover { handover_id })));
-            }
-            if desired == "running" && failed == Some(current_gen) {
-                return Ok(Err(Some(HandoverRejection::TerminalFailure)));
-            }
-            let incarnation: Option<String> =
-                sqlx::query_scalar("SELECT authorized_incarnation FROM workers WHERE id = $1")
-                    .bind(&worker)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            let Some(incarnation) = incarnation else {
-                return Ok(Err(Some(HandoverRejection::Stale {
-                    message: format!("origin worker {worker} was never authorized"),
-                })));
-            };
-            sqlx::query(
-                "INSERT INTO handovers (id, pipeline_id, request_id, request, mode, phase, reason, \
-                 origin_worker_id, origin_assignment_id, origin_assignment_generation, \
-                 origin_incarnation, requested_target) \
-                 VALUES ($1, $2, $3, $4, $5, 'waiting_for_target', $6, $7, $8, $9, $10, $11)",
-            )
-            .bind(&r.handover_id)
-            .bind(id)
-            .bind(&r.request_id)
-            .bind(Json(&r.request))
-            .bind(r.mode.as_str())
-            .bind(&r.reason)
-            .bind(&worker)
-            .bind(&assignment)
-            .bind(agen)
-            .bind(&incarnation)
-            .bind(&r.target)
-            .execute(&mut *tx)
-            .await?;
-            event(&mut tx, &r.handover_id, HandoverPhase::WaitingForTarget, "handover requested")
-                .await?;
-            let created = fetch_handover(&mut tx, &r.handover_id).await?;
-            tx.commit().await?;
-            Ok(Ok((created.ok_or_else(|| sqlx::Error::RowNotFound)?, true)))
-        };
-        match self.bounded(work).await {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(None)) => Err(StoreError::NotFound(r.pipeline_id.clone())),
-            Ok(Err(Some(rejection))) => Err(StoreError::HandoverRejected(rejection)),
-            // Lost a race on the one-active index or the request id.
-            Err(StoreError::Conflict(_)) => {
-                let existing = self.handovers(true, 1000).await?;
-                match existing.into_iter().find(|h| h.pipeline_id == r.pipeline_id) {
-                    Some(h) if h.request_id == r.request_id && h.request == r.request => {
-                        Ok((h, false))
-                    }
-                    Some(h) => {
-                        Err(StoreError::HandoverRejected(HandoverRejection::ActiveHandover {
-                            handover_id: h.id,
-                        }))
-                    }
-                    None => Err(StoreError::HandoverRejected(HandoverRejection::Stale {
-                        message: "a concurrent request won; read the handover list".into(),
-                    })),
-                }
-            }
-            Err(err) => Err(err),
+        match self.run_mutation(&Mutation::RequestHandover(r.clone())).await? {
+            Applied::Handover(h, c) => Ok((h, c)),
+            other => Err(ops::unexpected(&other)),
         }
     }
 
@@ -1263,7 +1114,7 @@ impl Catalog for PgStore {
     }
 
     async fn reserve_target(&self, t: &TargetReservation) -> Result<HandoverRecord, StoreError> {
-        let work = async {
+        let work = || async move {
             let mut tx = self.pool.begin().await?;
             let pipeline: Option<String> =
                 sqlx::query_scalar("SELECT pipeline_id FROM handovers WHERE id = $1")
@@ -1303,11 +1154,13 @@ impl Catalog for PgStore {
                     message: "the target must differ from the origin worker".into(),
                 });
             }
-            let authorized: Option<String> =
-                sqlx::query_scalar("SELECT authorized_incarnation FROM workers WHERE id = $1")
-                    .bind(&t.worker_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let authorized: Option<String> = sqlx::query_scalar(
+                "SELECT authorized_incarnation FROM workers WHERE id = $1 \
+                     AND blocked_incarnation IS NULL",
+            )
+            .bind(&t.worker_id)
+            .fetch_optional(&mut *tx)
+            .await?;
             if authorized.as_deref() != Some(t.incarnation.as_str()) {
                 return reject(HandoverRejection::Allocation(AllocationRejection::NotAuthorized));
             }
@@ -1343,7 +1196,7 @@ impl Catalog for PgStore {
             tx.commit().await?;
             Ok(Ok(updated.ok_or(sqlx::Error::RowNotFound)?))
         };
-        handover_result(self.bounded(work).await?, &t.handover_id)
+        handover_result(self.retrying(work).await?, &t.handover_id)
     }
 
     async fn advance_handover(
@@ -1352,58 +1205,15 @@ impl Catalog for PgStore {
         revision: Option<u64>,
         step: &Advance,
     ) -> Result<HandoverRecord, StoreError> {
-        let work = async {
-            let mut tx = self.pool.begin().await?;
-            let pipeline: Option<String> =
-                sqlx::query_scalar("SELECT pipeline_id FROM handovers WHERE id = $1")
-                    .bind(id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            let Some(pipeline) = pipeline else { return Ok(Err(None)) };
-            let row = lock_pipeline(&mut tx, &pipeline).await?;
-            let Some(h) = lock_handover(&mut tx, id).await? else { return Ok(Err(None)) };
-            let current_assignment: Option<String> = match &row {
-                Some(row) => row.try_get("assignment_id")?,
-                None => None,
-            };
-            let origin_authorized: Option<String> =
-                sqlx::query_scalar("SELECT authorized_incarnation FROM workers WHERE id = $1")
-                    .bind(&h.origin.worker_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            let ctx = handover::Context { current_assignment, origin_authorized };
-            let next = match handover::advance(&h, revision, step, &ctx, chrono::Utc::now()) {
-                Ok(Some(next)) => next,
-                Ok(None) => return Ok(Ok(h)),
-                Err(rejection) => return Ok(Err(Some(rejection))),
-            };
-            write_handover(&mut tx, &next).await?;
-            match step {
-                Advance::BeginRetirement { .. } | Advance::FreezeOrigin => {
-                    sqlx::query("UPDATE pipelines SET dispatch_frozen_by = $2 WHERE id = $1")
-                        .bind(&pipeline)
-                        .bind(id)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                Advance::Cancel => {
-                    sqlx::query("DELETE FROM target_holds WHERE handover_id = $1")
-                        .bind(id)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                Advance::AcceptEvidence { .. } | Advance::Complete => {}
-            }
-            event(&mut tx, id, next.phase, handover::event_message(step)).await?;
-            let updated = fetch_handover(&mut tx, id).await?;
-            tx.commit().await?;
-            Ok(Ok(updated.ok_or(sqlx::Error::RowNotFound)?))
-        };
-        handover_result(self.bounded(work).await?, id)
+        let m = Mutation::AdvanceHandover { id: id.to_owned(), revision, step: step.clone() };
+        match self.run_mutation(&m).await? {
+            Applied::Advanced(h) => Ok(h),
+            other => Err(ops::unexpected(&other)),
+        }
     }
 
     async fn cutover(&self, c: &Cutover) -> Result<HandoverRecord, StoreError> {
-        let work = async {
+        let work = || async move {
             let mut tx = self.pool.begin().await?;
             let found: Option<(String, Option<String>)> =
                 sqlx::query_as("SELECT pipeline_id, target_worker_id FROM handovers WHERE id = $1")
@@ -1441,11 +1251,13 @@ impl Catalog for PgStore {
                 });
             }
             let hold = h.hold.clone().filter(|hold| hold.worker_id == target);
-            let authorized: Option<String> =
-                sqlx::query_scalar("SELECT authorized_incarnation FROM workers WHERE id = $1")
-                    .bind(&target)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let authorized: Option<String> = sqlx::query_scalar(
+                "SELECT authorized_incarnation FROM workers WHERE id = $1 \
+                     AND blocked_incarnation IS NULL",
+            )
+            .bind(&target)
+            .fetch_optional(&mut *tx)
+            .await?;
             let valid = hold.as_ref().is_some_and(|hold| {
                 hold.incarnation == c.target_incarnation
                     && authorized.as_deref() == Some(c.target_incarnation.as_str())
@@ -1481,6 +1293,16 @@ impl Catalog for PgStore {
             .bind(&target)
             .bind(&c.new_assignment_id)
             .bind(next_gen)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE commands SET state = CASE WHEN may_have_escaped THEN 'superseded' \
+                 ELSE 'superseded_unsent' END, last_outcome = 'superseded: cutover', \
+                 updated_at = now() WHERE pipeline_id = $1 AND assignment_id = $2 \
+                 AND kind = 'apply' AND state IN ('ready', 'awaiting_observation')",
+            )
+            .bind(&pipeline)
+            .bind(&h.origin.assignment_id)
             .execute(&mut *tx)
             .await?;
             // The origin is safe: its unit and last command are history now.
@@ -1535,7 +1357,7 @@ impl Catalog for PgStore {
             tx.commit().await?;
             Ok(Ok(updated.ok_or(sqlx::Error::RowNotFound)?))
         };
-        handover_result(self.bounded(work).await?, &c.handover_id)
+        handover_result(self.retrying(work).await?, &c.handover_id)
     }
 
     async fn set_handover_blocker(
@@ -1595,32 +1417,215 @@ impl Catalog for PgStore {
         on: bool,
         reason: &str,
     ) -> Result<(WorkerRecord, bool), StoreError> {
-        let sql = format!(
-            "UPDATE workers SET maintenance = $2, \
-             maintenance_since = CASE WHEN $2 THEN now() ELSE NULL END, \
-             maintenance_reason = CASE WHEN $2 THEN $3 ELSE NULL END \
-             WHERE id = $1 AND maintenance IS DISTINCT FROM $2 RETURNING {WORKER_COLUMNS}"
-        );
-        let row = self
-            .bounded(
-                sqlx::query(sqlx::AssertSqlSafe(sql))
-                    .bind(worker_id)
-                    .bind(on)
-                    .bind(reason)
-                    .fetch_optional(&self.pool),
-            )
-            .await?;
-        if let Some(row) = row {
-            return Ok((decode_worker(&row)?, true));
-        }
-        match self.workers().await?.into_iter().find(|w| w.id == worker_id) {
-            Some(w) => Ok((w, false)),
-            None => Err(StoreError::RecoveryRejected(RecoveryRejection::NeverAuthorized)),
+        let m = Mutation::Maintenance {
+            worker_id: worker_id.to_owned(),
+            on,
+            reason: reason.to_owned(),
+        };
+        match self.run_mutation(&m).await? {
+            Applied::Maintenance(w, c) => Ok((w, c)),
+            other => Err(ops::unexpected(&other)),
         }
     }
 
     async fn ping(&self) -> Result<(), StoreError> {
         self.bounded(sqlx::query("SELECT 1").execute(&self.pool)).await.map(|_| ())
+    }
+
+    async fn mutate(
+        &self,
+        key: &RequestKey,
+        mutation: Mutation,
+        respond: impl Fn(&Applied) -> (u16, serde_json::Value) + Send + Sync,
+    ) -> Result<Keyed, StoreError> {
+        let (m, respond) = (&mutation, &respond);
+        let work = || async move {
+            let mut tx = self.pool.begin().await?;
+            // A concurrent request with the same key waits here until the
+            // first one commits or rolls back.
+            let fresh = sqlx::query(
+                "INSERT INTO api_requests (scope, key, fingerprint, status, response, controller) \
+                 VALUES ($1, $2, $3, 0, 'null', $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(&key.scope)
+            .bind(&key.key)
+            .bind(&key.fingerprint)
+            .bind(&key.controller)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1;
+            if !fresh {
+                let row = sqlx::query(
+                    "SELECT fingerprint, status, response, controller, created_at \
+                     FROM api_requests WHERE scope = $1 AND key = $2",
+                )
+                .bind(&key.scope)
+                .bind(&key.key)
+                .fetch_one(&mut *tx)
+                .await?;
+                let fingerprint: String = row.try_get("fingerprint")?;
+                if fingerprint != key.fingerprint {
+                    return Ok(Err(StoreError::IdempotencyConflict));
+                }
+                let status: i32 = row.try_get("status")?;
+                let Json(body): Json<serde_json::Value> = row.try_get("response")?;
+                return Ok(Ok(Keyed::Replayed(StoredResponse {
+                    status: u16::try_from(status).unwrap_or(500),
+                    body,
+                    controller: row.try_get("controller")?,
+                    created_at: row.try_get("created_at")?,
+                })));
+            }
+            let applied = match ops::apply_in(&mut tx, m).await? {
+                Ok(applied) => applied,
+                Err(err) => return Ok(Err(err)),
+            };
+            let (status, body) = respond(&applied);
+            sqlx::query(
+                "UPDATE api_requests SET status = $3, response = $4 WHERE scope = $1 AND key = $2",
+            )
+            .bind(&key.scope)
+            .bind(&key.key)
+            .bind(i32::from(status))
+            .bind(Json(&body))
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(Ok(Keyed::Applied(Box::new(applied))))
+        };
+        self.retrying(work).await?
+    }
+
+    async fn apply(&self, mutation: Mutation) -> Result<Applied, StoreError> {
+        self.run_mutation(&mutation).await
+    }
+
+    async fn stored_response(
+        &self,
+        key: &RequestKey,
+    ) -> Result<Option<StoredResponse>, StoreError> {
+        let row = sqlx::query(
+            "SELECT fingerprint, status, response, controller, created_at FROM api_requests \
+             WHERE scope = $1 AND key = $2",
+        )
+        .bind(&key.scope)
+        .bind(&key.key)
+        .fetch_optional(&self.pool);
+        let Some(row) = self.bounded(row).await? else { return Ok(None) };
+        let fingerprint: String = row.try_get("fingerprint").map_err(|_| corrupt("fingerprint"))?;
+        if fingerprint != key.fingerprint {
+            return Err(StoreError::IdempotencyConflict);
+        }
+        let status: i32 = row.try_get("status").map_err(|_| corrupt("status"))?;
+        let Json(body): Json<serde_json::Value> =
+            row.try_get("response").map_err(|_| corrupt("response"))?;
+        Ok(Some(StoredResponse {
+            status: u16::try_from(status).unwrap_or(500),
+            body,
+            controller: row.try_get("controller").map_err(|_| corrupt("controller"))?,
+            created_at: row.try_get("created_at").map_err(|_| corrupt("created_at"))?,
+        }))
+    }
+
+    async fn record_response(
+        &self,
+        key: &RequestKey,
+        status: u16,
+        body: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let update = sqlx::query(
+            "UPDATE api_requests SET status = $4, response = $5 \
+             WHERE scope = $1 AND key = $2 AND fingerprint = $3",
+        )
+        .bind(&key.scope)
+        .bind(&key.key)
+        .bind(&key.fingerprint)
+        .bind(i32::from(status))
+        .bind(Json(body))
+        .execute(&self.pool);
+        self.bounded(update).await.map(|_| ())
+    }
+
+    async fn prepare_command(&self, command: &NewCommand) -> Result<CommandRecord, StoreError> {
+        self.prepare_command_impl(command).await
+    }
+
+    async fn claim_command(&self, claim: &Claim) -> Result<ClaimOutcome, StoreError> {
+        self.claim_command_impl(claim).await
+    }
+
+    async fn finish_attempt(&self, result: &AttemptResult) -> Result<bool, StoreError> {
+        self.finish_attempt_impl(result).await
+    }
+
+    async fn resolve_commands(&self, command_ids: &[String]) -> Result<u64, StoreError> {
+        self.resolve_commands_impl(command_ids).await
+    }
+
+    async fn supersede_stale_commands(&self) -> Result<u64, StoreError> {
+        self.supersede_impl().await
+    }
+
+    async fn commands(
+        &self,
+        pipeline: Option<&PipelineId>,
+        pending_only: bool,
+        limit: usize,
+    ) -> Result<Vec<CommandRecord>, StoreError> {
+        self.commands_impl(pipeline, pending_only, limit).await
+    }
+
+    async fn command_events(&self, command_id: &str) -> Result<Vec<CommandEvent>, StoreError> {
+        self.command_events_impl(command_id).await
+    }
+
+    async fn outbox_stats(&self) -> Result<OutboxStats, StoreError> {
+        self.outbox_stats_impl().await
+    }
+
+    async fn release_claims(&self, controller: &str) -> Result<u64, StoreError> {
+        self.release_claims_impl(controller).await
+    }
+
+    async fn publish_observation(
+        &self,
+        report: &ObservationReport,
+    ) -> Result<ObservationOutcome, StoreError> {
+        self.publish_observation_impl(report).await
+    }
+
+    async fn observations(&self) -> Result<Vec<SharedObservation>, StoreError> {
+        self.observations_impl().await
+    }
+
+    async fn block_worker(
+        &self,
+        worker_id: &str,
+        incarnation: &str,
+        controller: &str,
+    ) -> Result<bool, StoreError> {
+        self.block_worker_impl(worker_id, incarnation, controller).await
+    }
+
+    async fn register_controller(&self, boot: &ControllerBoot) -> Result<(), StoreError> {
+        self.register_controller_impl(boot).await
+    }
+
+    async fn heartbeat_controller(
+        &self,
+        incarnation: &str,
+        stopped: bool,
+    ) -> Result<(), StoreError> {
+        self.heartbeat_impl(incarnation, stopped).await
+    }
+
+    async fn controllers(&self, limit: usize) -> Result<Vec<ControllerRecord>, StoreError> {
+        self.controllers_impl(limit).await
+    }
+
+    async fn adopt_config(&self, adoption: &ConfigAdoption) -> Result<ConfigOutcome, StoreError> {
+        self.adopt_config_impl(adoption).await
     }
 }
 
@@ -1803,6 +1808,10 @@ fn decode_worker(row: &PgRow) -> Result<WorkerRecord, StoreError> {
         maintenance_reason: row
             .try_get("maintenance_reason")
             .map_err(|_| get("maintenance_reason"))?,
+        blocked_incarnation: row
+            .try_get("blocked_incarnation")
+            .map_err(|_| get("blocked_incarnation"))?,
+        blocked_at: row.try_get("blocked_at").map_err(|_| get("blocked_at"))?,
     })
 }
 

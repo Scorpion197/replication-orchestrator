@@ -86,6 +86,7 @@ async fn m4_c05_stop_before_the_placement_commit_places_nothing() {
         assignment_id: "late".into(),
         incarnation: h.incarnation("worker-a"),
         reported_limit: 2,
+        config_revision: "test".into(),
         decision: serde_json::json!({}),
     };
     let outcome = h.store.place(&placement).await.unwrap();

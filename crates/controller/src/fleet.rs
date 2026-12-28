@@ -1,13 +1,12 @@
 use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    collections::{BTreeMap, HashSet},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
-use ro_common::PipelineId;
-use ro_protocol::{CallError, Inventory, PROTOCOL_VERSION, WorkerApi, WorkerInfo};
-use ro_store::{Catalog, StoreError};
+use ro_protocol::{CallError, Inventory, PROTOCOL_VERSION, WorkerApi, WorkerInfo, wire};
+use ro_store::{Catalog, ObservationOutcome, ObservationReport, StoreError};
 use serde::Serialize;
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -64,6 +63,8 @@ pub struct WorkerState {
     /// operator recovery can see what the previous process was doing.
     pub authorized_inventory: Option<Inventory>,
     pub last_error: Option<String>,
+    /// Set when this view comes from another replica's shared observation.
+    pub observed_by: Option<String>,
 }
 
 impl WorkerState {
@@ -80,6 +81,7 @@ impl WorkerState {
             authorized: None,
             authorized_inventory: None,
             last_error: None,
+            observed_by: None,
         }
     }
 
@@ -114,8 +116,7 @@ impl WorkerState {
     }
 }
 
-/// One configured worker: its client, latest observation and the commands
-/// recently sent to it.
+/// One configured worker: its client and latest observation.
 #[derive(Debug)]
 pub struct WorkerSlot<W> {
     pub id: String,
@@ -127,7 +128,10 @@ pub struct WorkerSlot<W> {
     /// Wakes this worker's reconciler after each observation.
     pub observed: Notify,
     permits: Semaphore,
-    sent: Mutex<HashMap<PipelineId, (String, u64)>>,
+    /// Controller incarnation publishing this slot's observations.
+    observer: OnceLock<String>,
+    /// Command ids this replica already marked resolved.
+    resolved: Mutex<HashSet<String>>,
 }
 
 impl<W: WorkerApi> WorkerSlot<W> {
@@ -140,7 +144,8 @@ impl<W: WorkerApi> WorkerSlot<W> {
             poll_now: Notify::new(),
             observed: Notify::new(),
             permits: Semaphore::new(settings.rpc_concurrency_per_worker),
-            sent: Mutex::new(HashMap::new()),
+            observer: OnceLock::new(),
+            resolved: Mutex::new(HashSet::new()),
         }
     }
 
@@ -169,21 +174,21 @@ impl<W: WorkerApi> WorkerSlot<W> {
         }
     }
 
-    /// Whether `command_id` was already sent and no newer inventory has been
-    /// received since: avoids resending until the worker's state is re-read.
-    pub fn sent_recently(&self, id: &PipelineId, command_id: &str, sequence: u64) -> bool {
-        self.sent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(id)
-            .is_some_and(|(sent, at)| sent == command_id && *at >= sequence)
+    pub fn set_observer(&self, controller: &str) {
+        let _ = self.observer.set(controller.to_owned());
     }
 
-    pub fn note_sent(&self, id: &PipelineId, command_id: &str, sequence: u64) {
-        self.sent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.clone(), (command_id.to_owned(), sequence));
+    pub fn observer(&self) -> &str {
+        self.observer.get().map_or("controller", String::as_str)
+    }
+
+    /// Keeps only the ids not yet resolved by this replica, and remembers them.
+    pub fn unresolved(&self, ids: Vec<String>) -> Vec<String> {
+        let mut seen = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.len() > 10_000 {
+            seen.clear();
+        }
+        ids.into_iter().filter(|id| seen.insert(id.clone())).collect()
     }
 }
 
@@ -224,6 +229,7 @@ pub async fn poll<S: Catalog, W: WorkerApi>(
     settings: &ControllerSettings,
 ) {
     let timeout = settings.rpc_timeout();
+    let started = Instant::now();
     let observed = async {
         let info = slot.call(timeout, slot.api.describe()).await?;
         let inventory = slot.call(timeout, slot.api.inventory()).await?;
@@ -242,46 +248,68 @@ pub async fn poll<S: Catalog, W: WorkerApi>(
         );
     }
     let verification = verify(slot, store, &info, &inventory).await;
-    let mut st = slot.lock();
-    let older = st.inventory.as_ref().is_some_and(|prev| {
-        prev.incarnation == inventory.incarnation && prev.sequence >= inventory.sequence
-    });
-    if older {
-        debug!(worker_id = %slot.id, sequence = inventory.sequence, "out-of-order inventory ignored");
-        return;
-    }
-    if st.connectivity != Connectivity::Reachable {
-        info!(worker_id = %slot.id, incarnation = %info.incarnation, previous = ?st.connectivity,
-            "worker reachable");
-    }
-    if st.verification != verification.0 {
-        match &verification.0 {
-            Verification::Verified => {
-                info!(worker_id = %slot.id, incarnation = %info.incarnation, "worker verified")
+    let report = {
+        let mut st = slot.lock();
+        let older = st.inventory.as_ref().is_some_and(|prev| {
+            prev.incarnation == inventory.incarnation && prev.sequence >= inventory.sequence
+        });
+        if older {
+            debug!(worker_id = %slot.id, sequence = inventory.sequence, "out-of-order inventory ignored");
+            return;
+        }
+        if st.connectivity != Connectivity::Reachable {
+            info!(worker_id = %slot.id, incarnation = %info.incarnation, previous = ?st.connectivity,
+                "worker reachable");
+        }
+        if st.verification != verification.0 {
+            match &verification.0 {
+                Verification::Verified => {
+                    info!(worker_id = %slot.id, incarnation = %info.incarnation, "worker verified")
+                }
+                other => {
+                    warn!(worker_id = %slot.id, incarnation = %info.incarnation, condition = ?other,
+                    "worker not authorized for commands")
+                }
             }
-            other => {
-                warn!(worker_id = %slot.id, incarnation = %info.incarnation, condition = ?other,
-                "worker not authorized for commands")
+        }
+        st.connectivity = Connectivity::Reachable;
+        st.consecutive_failures = 0;
+        st.latest_ok = true;
+        st.last_error = None;
+        st.verification = verification.0;
+        if verification.1.is_some() {
+            st.authorized = verification.1;
+        }
+        if st.authorized.as_deref() == Some(info.incarnation.as_str()) {
+            st.authorized_inventory = Some(inventory.clone());
+        }
+        st.received_at = Some(Instant::now());
+        st.received_wall = Some(Utc::now());
+        let verified = st.verification == Verification::Verified;
+        let report = verified.then(|| ObservationReport {
+            worker_id: slot.id.clone(),
+            incarnation: info.incarnation.clone(),
+            sequence: inventory.sequence,
+            sampled_ago: started.elapsed(),
+            controller: slot.observer().to_owned(),
+            info: wire::encode_info(&info),
+            inventory: wire::encode_inventory(&inventory),
+        });
+        st.info = Some(info);
+        st.inventory = Some(inventory);
+        report
+    };
+    slot.observed.notify_one();
+    if let Some(report) = report {
+        match store.publish_observation(&report).await {
+            Ok(ObservationOutcome::Accepted | ObservationOutcome::Stale { .. }) => {}
+            Ok(ObservationOutcome::NotAuthorized) => debug!(worker_id = %slot.id,
+                "shared observation refused: incarnation no longer authorized"),
+            Err(err) => {
+                debug!(worker_id = %slot.id, error = %err, "shared observation not published")
             }
         }
     }
-    st.connectivity = Connectivity::Reachable;
-    st.consecutive_failures = 0;
-    st.latest_ok = true;
-    st.last_error = None;
-    st.verification = verification.0;
-    if verification.1.is_some() {
-        st.authorized = verification.1;
-    }
-    if st.authorized.as_deref() == Some(info.incarnation.as_str()) {
-        st.authorized_inventory = Some(inventory.clone());
-    }
-    st.received_at = Some(Instant::now());
-    st.received_wall = Some(Utc::now());
-    st.info = Some(info);
-    st.inventory = Some(inventory);
-    drop(st);
-    slot.observed.notify_one();
 }
 
 fn record_failure<W: WorkerApi>(slot: &WorkerSlot<W>, settings: &ControllerSettings, error: &str) {
@@ -336,6 +364,20 @@ async fn verify<S: Catalog, W: WorkerApi>(
         Ok(workers) => workers.into_iter().find(|w| w.id == slot.id),
         Err(err) => return cached(slot, info, &err),
     };
+    if let Some(blocked) = record.as_ref().and_then(|r| r.blocked_incarnation.clone()) {
+        let authorized = record.map(|r| r.authorized_incarnation);
+        return (
+            Verification::RecoveryRequired {
+                authorized: authorized.clone(),
+                observed: info.incarnation.clone(),
+                reason: format!(
+                    "incarnation {blocked} answered for this worker; the recovery blocker stays \
+                     until an operator recovery"
+                ),
+            },
+            authorized,
+        );
+    }
     let authorized = match record {
         Some(record) => record.authorized_incarnation,
         None if inventory.executions.is_empty() => {
@@ -366,6 +408,12 @@ async fn verify<S: Catalog, W: WorkerApi>(
     let verification = if authorized == info.incarnation {
         Verification::Verified
     } else {
+        match store.block_worker(&slot.id, &info.incarnation, slot.observer()).await {
+            Ok(true) => warn!(worker_id = %slot.id, authorized = %authorized,
+                observed = %info.incarnation, "recovery blocker set for all replicas"),
+            Ok(false) => {}
+            Err(err) => debug!(worker_id = %slot.id, error = %err, "recovery blocker not recorded"),
+        }
         Verification::RecoveryRequired {
             authorized: Some(authorized.clone()),
             observed: info.incarnation.clone(),

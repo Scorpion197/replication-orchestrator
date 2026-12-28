@@ -2274,6 +2274,7 @@ dependencies = [
  "ro-worker",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "thiserror",
  "tokio",

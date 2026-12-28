@@ -1,15 +1,17 @@
 use std::{sync::Arc, time::Duration};
 
-use chrono::Utc;
 use futures_util::{StreamExt, stream};
-use ro_protocol::{ApplyOutcome, Intent, IntentCommand, WorkerApi};
-use ro_store::{Admission, AdmitOutcome, Catalog, Dispatch, PipelineRecord, StoreError};
+use ro_protocol::{ApplyOutcome, ApplyResult, CallError, Intent, IntentCommand, WorkerApi, wire};
+use ro_store::{
+    Admission, AdmitOutcome, Catalog, CommandKind, NewCommand, PipelineRecord, StoreError,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
     assess::Action,
     fleet::{WorkerSlot, WorkerState},
+    outbox,
     scheduling::{self, Wait},
     service::{Controller, desired},
 };
@@ -72,6 +74,9 @@ pub async fn pass<S: Catalog, W: WorkerApi>(
     slot: &WorkerSlot<W>,
     cancel: &CancellationToken,
 ) -> Result<(), StoreError> {
+    if controller.config_blocked() {
+        return Ok(());
+    }
     let records = controller.store.list().await?;
     let state = slot.state();
     let account = scheduling::worker_account(
@@ -87,6 +92,7 @@ pub async fn pass<S: Catalog, W: WorkerApi>(
     }
     let mut planned = Vec::new();
     let mut releases = Vec::new();
+    let mut settled = Vec::new();
     for record in records {
         if record.assignment.as_ref().is_none_or(|a| a.worker_id != slot.id) {
             continue;
@@ -100,7 +106,19 @@ pub async fn pass<S: Catalog, W: WorkerApi>(
         {
             releases.push((record.id().clone(), a.assignment_id.clone(), record.generation));
         }
+        if assessment.action == Action::None
+            && let Some(d) = record.dispatch.as_ref().filter(|d| d.worker_id == slot.id)
+        {
+            settled.push(d.command_id.clone());
+        }
         planned.push((record, assessment.action));
+    }
+    // Bookkeeping only: a resolved command can still be replayed.
+    let settled = slot.unresolved(settled);
+    if !settled.is_empty()
+        && let Err(err) = controller.store.resolve_commands(&settled).await
+    {
+        debug!(worker_id = %slot.id, error = %err, "settled commands not marked resolved");
     }
     for (id, assignment_id, generation) in releases {
         match controller.store.release_execution(&id, &assignment_id, generation).await {
@@ -208,6 +226,7 @@ async fn admit<S: Catalog, W: WorkerApi>(
         incarnation: info.incarnation.clone(),
         generation,
         reported_limit: u32::try_from(info.max_active_executions).unwrap_or(u32::MAX),
+        config_revision: controller.placement.budgets.revision.clone(),
     };
     match controller.store.admit(&admission).await {
         Ok(AdmitOutcome::Reserved) => {
@@ -235,8 +254,8 @@ async fn admit<S: Catalog, W: WorkerApi>(
     }
 }
 
-/// Records the command durably, then sends it. A command whose recording
-/// fails or turns out stale is never sent.
+/// Sends the intent through the outbox: only a committed claim, revalidated
+/// against current authority, lets it leave this process.
 async fn dispatch<S: Catalog, W: WorkerApi>(
     controller: &Controller<S, W>,
     slot: &WorkerSlot<W>,
@@ -254,44 +273,42 @@ async fn dispatch<S: Catalog, W: WorkerApi>(
     let generation = record.generation;
     let command_id =
         IntentCommand::command_id_for(&assignment.assignment_id, &incarnation, generation, intent);
-    if slot.sent_recently(id, &command_id, inventory.sequence) {
-        debug!(pipeline_id = %id, %command_id, "already sent; waiting for a newer observation");
-        return;
-    }
-    let entry = Dispatch {
+    let command = IntentCommand {
+        pipeline_id: id.clone(),
+        assignment_id: assignment.assignment_id.clone(),
+        assignment_generation: assignment.generation,
         worker_id: slot.id.clone(),
         incarnation: incarnation.clone(),
         generation,
-        intent: desired(intent),
+        intent,
         command_id: command_id.clone(),
-        dispatched_at: Utc::now(),
+        definition: record.definition.clone(),
     };
-    match controller.store.record_dispatch(id, &assignment.assignment_id, &entry).await {
-        Ok(true) => {}
-        Ok(false) => {
-            debug!(pipeline_id = %id, %command_id, "intent or authorization changed; not sent");
-            return;
-        }
-        Err(err) => {
-            warn!(pipeline_id = %id, %command_id, error = %err,
-                "dispatch could not be recorded; not sent");
-            return;
-        }
-    }
-    slot.note_sent(id, &command_id, inventory.sequence);
-    let command = IntentCommand {
+    let new = NewCommand {
+        command_id: command_id.clone(),
+        kind: CommandKind::Apply,
         pipeline_id: id.clone(),
         assignment_id: assignment.assignment_id.clone(),
         assignment_generation: assignment.generation,
         worker_id: slot.id.clone(),
         incarnation,
         generation,
-        intent,
-        command_id: command_id.clone(),
-        definition: record.definition.clone(),
+        intent: Some(desired(intent)),
+        handover_id: None,
+        payload: wire::encode_command(&command),
     };
     let timeout = controller.settings.rpc_timeout();
-    match slot.call(timeout, slot.api.apply(command)).await {
+    let send = |bytes: Vec<u8>| async move {
+        let command = wire::decode_command(&bytes).map_err(CallError::Rejected)?;
+        slot.call(timeout, slot.api.apply(command)).await
+    };
+    let outcome = |r: &ApplyResult| r.outcome.to_string();
+    let Some(result) =
+        outbox::deliver(controller, slot, new, inventory.sequence, send, outcome).await
+    else {
+        return;
+    };
+    match result {
         Ok(result) => {
             use ApplyOutcome as O;
             match result.outcome {

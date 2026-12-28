@@ -678,8 +678,22 @@ impl Client {
         Self { base, http }
     }
 
+    /// Retries transport errors: reads are safe, and writes carry an idempotency key.
+    async fn execute(request: reqwest::RequestBuilder) -> reqwest::Response {
+        for _ in 0..3 {
+            match request.try_clone().expect("cloneable request").send().await {
+                Ok(response) => return response,
+                Err(err) if err.is_connect() || err.is_request() => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(err) => panic!("API request failed: {err:?}"),
+            }
+        }
+        request.send().await.expect("API request failed")
+    }
+
     async fn send(&self, request: reqwest::RequestBuilder) -> (u16, Value) {
-        let response = request.send().await.expect("API request failed");
+        let response = Self::execute(request).await;
         let status = response.status().as_u16();
         let text = response.text().await.unwrap();
         for secret in secret_values() {
@@ -692,16 +706,57 @@ impl Client {
         self.send(self.http.get(format!("{}{path}", self.base))).await
     }
 
+    /// A fresh key: every helper call is a new logical request.
+    fn fresh_key() -> String {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        format!("test-{}-{nanos:x}-{n}", std::process::id())
+    }
+
     pub async fn post(&self, path: &str, body: Option<Value>) -> (u16, Value) {
+        self.post_keyed(path, body, Some(&Self::fresh_key())).await
+    }
+
+    /// `key: None` sends no Idempotency-Key header.
+    pub async fn post_keyed(
+        &self,
+        path: &str,
+        body: Option<Value>,
+        key: Option<&str>,
+    ) -> (u16, Value) {
+        self.post_with_headers(path, body, key).await.0
+    }
+
+    /// Also returns whether the response was replayed.
+    pub async fn post_with_headers(
+        &self,
+        path: &str,
+        body: Option<Value>,
+        key: Option<&str>,
+    ) -> ((u16, Value), bool) {
         let mut request = self.http.post(format!("{}{path}", self.base));
+        if let Some(key) = key {
+            request = request.header("Idempotency-Key", key);
+        }
         if let Some(body) = body {
             request = request.json(&body);
         }
-        self.send(request).await
+        let response = Self::execute(request).await;
+        let replayed = response.headers().contains_key("idempotent-replayed");
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap();
+        for secret in secret_values() {
+            assert!(!text.contains(&secret), "API response leaked a secret: {text}");
+        }
+        ((status, serde_json::from_str(&text).unwrap_or(Value::String(text))), replayed)
     }
 
     pub async fn put(&self, path: &str, body: Value) -> (u16, Value) {
-        self.send(self.http.put(format!("{}{path}", self.base)).json(&body)).await
+        let request = self.http.put(format!("{}{path}", self.base)).json(&body);
+        self.send(request.header("Idempotency-Key", Self::fresh_key())).await
     }
 
     pub async fn assign(&self, pipe: &Pipe, worker: &str) -> (u16, Value) {

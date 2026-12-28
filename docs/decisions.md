@@ -1,9 +1,137 @@
-# Decision record (Milestones 1-5)
+# Decision record (Milestones 1-6)
 
-Short records of decisions and trade-offs. The M5 design questions
+Short records of decisions and trade-offs. This file starts with the M6
+decisions and the answers to milestone6.md §19. The M5 design questions
 (milestone5.md §19) are answered in [handover-safety.md](handover-safety.md#4-answers-to-m5-19),
-next to the ETL investigation they depend on. This file starts with the other
-M5 decisions, then the M4 (§15), M3 (§15), M2 (§14) and M1 (§7) answers.
+next to the ETL investigation they depend on. Then come the other M5
+decisions and the M4 (§15), M3 (§15), M2 (§14) and M1 (§7) answers.
+
+## Decisions (M6)
+
+- **Active-active on one PostgreSQL.** Every replica serves the API and runs
+  every loop (reconciler, scheduler, handover, outbox sweep). There is no
+  leader. Correctness comes from conditional transactions and the outbox, not
+  from who runs a loop. A duplicate pass only wastes work.
+- **The outbox replaces `sent_recently`.** Every state-changing worker RPC
+  (`ApplyIntent`, `RetireAssignment`) is a `commands` row first. The row holds
+  the exact protobuf bytes. Any replica may claim it and must send those bytes.
+- **Escape is sticky.** `may_have_escaped` is set in the claim transaction,
+  before any send, and a trigger refuses to clear it. A command is final only
+  as `superseded_unsent` (never claimed) or `superseded` (claimed, then
+  outdated). `resolved` means "effect observed" and may be claimed again if a
+  newer observation shows it is needed.
+- **A claim is a work lease, not a proof.** Its expiry lets another replica
+  resend. It is never read as "not delivered". The worker's generation order,
+  stop barriers and retirement tombstones make a resend harmless.
+- **Claims need a newer observation.** A non-ready command is claimable again
+  only when the claimer has seen a worker inventory with a higher sequence
+  than the attempt was based on, after the backoff. Replicas cannot spin on one
+  command.
+- **Authority is re-checked in the claim transaction.** A permanent change
+  (generation, assignment, incarnation, freeze, terminal failure) supersedes the
+  command. A temporary one (no reservation yet, recovery blocker) refuses the
+  claim only.
+- **Observations are shared but advisory.** `worker_observations` keeps the
+  newest complete snapshot per worker, from any replica. A write is
+  conditional on the authorized incarnation and a higher sequence. The API uses
+  it when the local poll is stale (`observed_via`). Releases and absence still
+  need the replica's own fresh poll.
+- **The recovery blocker is a column.** An unexpected incarnation sets
+  `workers.blocked_incarnation`. Placement, admission, holds, cutover, dispatch
+  and claims refuse the worker until `recover` clears it. A later old snapshot
+  cannot hide it.
+- **Idempotency is global, per route.** `api_requests (scope, key)` with scope
+  `METHOD path` and a SHA-256 of the canonical JSON body. The key row and the
+  mutation commit in one transaction; the full response is stored after. Only
+  successful answers are bound to a key: a 4xx or 5xx changed nothing, so a
+  retry is evaluated again.
+- **Configuration is adopted, not merged.** `control_config` holds one
+  revision (an FNV hash of roster, clusters and profiles). The first replica
+  adopts it. A replica with another revision serves reads, is not ready and
+  refuses mutations until it is restarted with the same file or with
+  `--adopt-config`. Placement and admission carry the revision and fail if it
+  moved.
+- **Whole-transaction retry.** Serialization failures and deadlocks are
+  retried up to 3 times with jitter, a lost unique-key race once. Nothing
+  external happens inside a transaction, so a retry is always safe.
+- **Shutdown is local.** A stopping replica sends nothing to workers, keeps
+  every intent, releases its claims and marks itself stopped.
+- **The local proxy is a demo.** `ro-controller proxy` is a small TCP proxy
+  that probes `/readyz` and cuts connections to a replica that becomes
+  unready. Production would use a real load balancer with the same probe.
+
+## Answers to M6 spec §19
+
+1. **Active-active without leader election.**
+   - Replication data never passes through a controller, so only management needs to be available.
+   - Every decision is a conditional write to one PostgreSQL, which serializes them. Two replicas doing the same pass produce one result.
+   - A leader would only reduce duplicate work. It would not add safety, because a paused leader is the same problem as a paused replica.
+2. **Invariants PostgreSQL must enforce.**
+   - One binding and one active handover per pipeline (unique indexes, row locks).
+   - Source quota and worker execution limits, including target holds.
+   - Monotonic generations; terminal failure markers.
+   - Command immutability: payload set once, sticky escape, non-regressing attempts, no reopening of superseded commands (trigger).
+   - One outcome per idempotency key; config revision on allocation.
+   - A Tokio mutex covers one process only, so it protects nothing here.
+3. **Budget transactions and lock order.**
+   - Placement and admission run at READ COMMITTED with explicit row locks in one order: pipeline row, source budget row, worker budget row.
+   - Totals are recounted under those locks, so two placements on different workers still serialize on the shared source row (`m4_c02`).
+   - Claim and intent change can lock in opposite order (command then pipeline, pipeline then commands). The resulting deadlock is detected by PostgreSQL and the whole transaction is retried (`m6_c15`, `m6_c26`).
+4. **Linearization of an intent; lost commit response.**
+   - The commit of the intent transaction, which also inserts the idempotency row.
+   - If the response is lost, the client retries with the same key on any replica. The stored outcome is returned and the generation does not move (`m6_c03_c05`, api_pg `m6_c01_c03`).
+   - If the store's own commit outcome is unknown to the controller, it answers 503. The same key resolves it on retry.
+5. **Key scope.**
+   - The key is bound to the route and the body fingerprint, not to the current state.
+   - A replay always returns the historical answer and never re-runs the mutation. An old start key replayed after a newer stop does not start anything.
+   - `expected_generation` on start and stop lets a client make the intent itself conditional (409 `stale_intent`).
+6. **Command identity versus claim.**
+   - Identity: `assignment/incarnation/generation/intent` for apply, `handover/assignment/incarnation` for retire. It is deterministic, so every replica plans the same row.
+   - The claim is (`claimed_by`, `attempt`, expiry). It changes on every resend; the identity and bytes never do.
+   - Results are written only for the current attempt; older ones become `late_result` history (`m6_c18_u11`).
+7. **Why escape is persisted before send.**
+   - A sender may die right after the RPC leaves. If escape were written after, a crash would leave "never sent" for a command the worker may have applied. Its unit could be released and a stop barrier skipped.
+   - With escape in the claim transaction, every uncertain case is visible to every replica.
+8. **Paused claimer after a newer intent.**
+   - The claim expires. Another replica sends the newer stop; the worker installs the stop barrier for that generation.
+   - The paused replica resumes and sends its old start (stored bytes). The worker answers `STALE_GENERATION`. Its result is a `late_result` or lands on a superseded command and changes nothing.
+   - The execution unit is released only after a fresh observation shows the stop (`e06` in `m6.rs`).
+9. **Unsent versus uncertain.**
+   - Provably unsent: `attempt = 0`, `may_have_escaped = false`, and it becomes `superseded_unsent` in a transaction that sees exactly that.
+   - Anything once claimed is uncertain forever. An expired claim only means the claimer stopped reporting; the bytes may be in the network or applied.
+10. **Snapshot ordering.**
+    - Each worker incarnation numbers its inventory snapshots with a counter that grows on every `ListExecutions`.
+    - The shared write keeps a snapshot only for the authorized, unblocked incarnation and a higher sequence (`m6_c22_c23`).
+    - Sequences of different incarnations are never compared.
+11. **One replica cut off, another observing.**
+    - Each replica polls on its own. A cut-off replica marks its own view stale and sends nothing.
+    - Its API shows the newest shared snapshot with `observed_via: <replica>` and its age, so clients see the same state from any replica (`e08`).
+    - Decisions that need absence (releases) wait for a replica with its own fresh poll.
+12. **Authorization, retirement and cutover across replicas.**
+    - Each is a single conditional transaction on the handover and pipeline rows (M5), now also gated by the blocker and the config revision.
+    - The retire command is created with `retiring_origin`. Cutover supersedes the old assignment's pending commands in the same transaction (`m6_c24`).
+    - Replicas racing on a step all see the same row state; one commits, the others no-op.
+13. **Terminal failure versus admission.**
+    - The failure marker is a generation-scoped column written conditionally. Admission and claim both re-read it in their transaction and refuse a failed generation (`u04`).
+14. **Bounding claim pressure.**
+    - A claim needs a newer observation and an elapsed backoff; the backoff grows per attempt.
+    - The scheduler's bounded queue scan skips blocked prefixes (`m4_c22`).
+    - Reconciler and handover passes have fixed concurrency per replica.
+    - Recovery is not delayed by this: an expired claim plus a new poll is enough.
+15. **Shared store down.**
+    - Guaranteed: running pipelines keep replicating; no mutation is acknowledged; no command is sent; no unit is released (`e07_e12`).
+    - Not guaranteed: management availability. Every replica is unready.
+    - An HA store would need synchronous replication with a single writable primary and fencing of the old primary, so that a committed claim or intent is never lost on failover.
+16. **Mixed versions and migration.**
+    - Workers are unchanged (protocol v1); the outbox is controller-only.
+    - Controllers register their version. All replicas must run the same configuration revision; a different binary with the same schema is tolerated only within one migration.
+    - 0005 turns each M5 dispatch into a possibly escaped command (`may_have_escaped`, `attempt = 1`, `migrated`). One for the current assignment waits for an observation; an older one is kept as `superseded` history. A retirement of a handover still in `retiring_origin` stays pending. Nothing is marked unsent (`m6_c28`).
+    - Upgrade: stop every M5 controller, run `ro-controller migrate`, start the M6 replicas.
+17. **Separate measurements.**
+    - API availability: the gap after a replica kill until the proxy accepts a keyed mutation.
+    - Reconciliation progress: kill until the committed operation is observed running.
+    - Replication delivery: insert time of source markers until they are in ClickHouse.
+    - All three are measured by `m01` in `e2e_m6.rs`; results are in the README.
 
 ## Decisions (M5)
 

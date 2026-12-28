@@ -53,3 +53,11 @@ The workers serve it with Tonic.
 
 - **Deadlines.** The client sets one on every call (`rpc_timeout_ms`). A timeout means "outcome unknown": the controller re-reads the inventory before it replays anything.
 - **Run ids.** They are per-incarnation counters, shown as `<incarnation>-<n>`.
+
+## Multiple controllers (M6)
+
+- The protocol is unchanged (version 1). Workers do not know how many controllers exist.
+- Every `ApplyIntent` and `RetireAssignment` comes from an outbox row. The bytes are encoded once (`ro_protocol::wire`) and stored; every resend, by any replica, sends the same bytes.
+- Encoding is deterministic: the messages have no map fields.
+- The same command may arrive more than once, from different controllers, in any order. Generation order, stop barriers and tombstones make that safe, as in M3 and M5.
+- `ListExecutions.sequence` grows on every snapshot of one incarnation. Controllers use it to order shared observations. Sequences of different incarnations are not compared.

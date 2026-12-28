@@ -11,21 +11,29 @@ use chrono::{DateTime, Utc};
 use ro_common::{
     CleanupState, ConfigIssue, LifecycleState, PipelineId, PipelineStatus, RuntimeOptions,
 };
-use ro_protocol::{Execution, Intent, WorkerApi};
+use ro_protocol::{Execution, Intent, PROTOCOL_VERSION, WorkerApi};
 use ro_store::{
-    AssignmentOrigin, Catalog, Created, DesiredState, PipelineRecord, Recovery, StoreError,
+    Applied, AssignmentOrigin, Catalog, ConfigAdoption, ConfigOutcome, Created, DesiredState,
+    Keyed, Mutation, PipelineRecord, Recovery, RequestKey, StoreError, StoredResponse,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::{
     assess::{Action, Assessment, Condition, Inputs, ObservedState, Placement, assess, run_label},
     config::ControllerSettings,
-    fleet::{Connectivity, Fleet, Verification, WorkerState},
+    fleet::{Connectivity, Fleet, Verification, WorkerSlot, WorkerState},
+    membership::SharedObservations,
+    outbox::Faults,
     profiles::{CreatePipeline, Profiles},
     scheduling::{self, PlacementConfig, ResourceRequest, Waits},
 };
+
+tokio::task_local! {
+    /// Idempotency key of the API request being handled, if any.
+    pub(crate) static REQUEST: RequestKey;
+}
 
 /// State shared between the API and the reconcilers of one control-plane instance.
 #[derive(Debug, Default)]
@@ -33,10 +41,21 @@ pub struct Health {
     pub reconciler_running: AtomicBool,
     pub scheduler_running: AtomicBool,
     pub accepting: AtomicBool,
+    /// Why this replica may not mutate: its configuration differs from the
+    /// adopted one. `None` when compatible.
+    config_problem: Mutex<Option<String>>,
     notes: Mutex<HashMap<PipelineId, String>>,
 }
 
 impl Health {
+    pub fn set_config_problem(&self, problem: Option<String>) {
+        *self.config_problem.lock().unwrap_or_else(PoisonError::into_inner) = problem;
+    }
+
+    pub fn config_problem(&self) -> Option<String> {
+        self.config_problem.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Remembers why a worker last refused a command for this pipeline.
     pub fn note(&self, id: &PipelineId, message: Option<String>) {
         let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -75,6 +94,11 @@ pub enum ServiceError {
     InvalidRequest(String),
     #[error("handover rejected: {0}")]
     HandoverPrecondition(String),
+    #[error("configuration mismatch: {0}")]
+    ConfigMismatch(String),
+    /// Not an error: the request's key already committed; answer with this.
+    #[error("replayed response")]
+    Replayed(StoredResponse),
 }
 
 #[derive(Debug)]
@@ -89,6 +113,11 @@ pub struct Controller<S, W> {
     pub placement: PlacementConfig,
     /// Latest scheduling and admission waits, for status only.
     pub waits: Waits,
+    /// Fresh for every boot; the identity in claims, events and diagnostics.
+    pub incarnation: String,
+    pub replica_id: String,
+    pub shared: SharedObservations,
+    pub faults: Faults,
     tokens: AtomicU64,
 }
 
@@ -120,6 +149,10 @@ pub struct PipelineView {
     pub detail: Option<String>,
     /// Whether `observed_state` and `run` come from a fresh, verified observation.
     pub observation_fresh: bool,
+    /// The replica whose shared observation this status uses, when this
+    /// replica's own observation of the worker is not fresh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_via: Option<String>,
     pub observed_incarnation: Option<String>,
     pub last_observed_at: Option<DateTime<Utc>>,
     /// From the last observation, when the current one is not trustworthy.
@@ -474,6 +507,16 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
         let health = Health::default();
         health.accepting.store(true, Ordering::SeqCst);
         let (intents, _) = watch::channel(0);
+        let replica_id = settings.replica_name().to_owned();
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() & 0xffff_ffff_ffff);
+        let n = BOOTS.fetch_add(1, Ordering::Relaxed);
+        let incarnation =
+            format!("{replica_id}-{nanos:012x}{:04x}{n:x}", std::process::id() & 0xffff);
+        for slot in fleet.slots() {
+            slot.set_observer(&incarnation);
+        }
         Self {
             store,
             fleet,
@@ -483,6 +526,10 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             intents,
             placement: PlacementConfig::default(),
             waits: Waits::default(),
+            incarnation,
+            replica_id,
+            shared: SharedObservations::default(),
+            faults: Faults::from_env(),
             tokens: AtomicU64::new(0),
         }
     }
@@ -498,11 +545,80 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
     }
 
     pub(crate) fn accepting(&self) -> Result<(), ServiceError> {
-        if self.health.accepting.load(Ordering::SeqCst) {
-            Ok(())
-        } else {
-            Err(ServiceError::ShuttingDown)
+        if !self.health.accepting.load(Ordering::SeqCst) {
+            return Err(ServiceError::ShuttingDown);
         }
+        match self.health.config_problem() {
+            Some(problem) => Err(ServiceError::ConfigMismatch(problem)),
+            None => Ok(()),
+        }
+    }
+
+    /// Commits one management mutation; with the request's idempotency key
+    /// when there is one. A key that already committed answers `Replayed`.
+    pub(crate) async fn commit(&self, mutation: Mutation) -> Result<Applied, ServiceError> {
+        match REQUEST.try_with(Clone::clone) {
+            Ok(key) => match self.store.mutate(&key, mutation, summary).await? {
+                Keyed::Applied(applied) => Ok(*applied),
+                Keyed::Replayed(stored) => Err(ServiceError::Replayed(stored)),
+            },
+            Err(_) => Ok(self.store.apply(mutation).await?),
+        }
+    }
+
+    /// Adopts this replica's configuration as the shared one, or checks that
+    /// it matches. On a mismatch the replica stays unready and mutates nothing.
+    pub async fn adopt_config(&self, replace: bool) -> Result<ConfigOutcome, StoreError> {
+        let adoption = ConfigAdoption {
+            budgets: self.placement.budgets.clone(),
+            protocol_version: PROTOCOL_VERSION,
+            controller: self.incarnation.clone(),
+            replace,
+        };
+        let outcome = self.store.adopt_config(&adoption).await?;
+        let revision = &adoption.budgets.revision;
+        match &outcome {
+            ConfigOutcome::Adopted => {
+                info!(%revision, replace, "configuration adopted; budgets synchronized");
+                self.health.set_config_problem(None);
+            }
+            ConfigOutcome::Matches => {
+                if self.health.config_problem().is_some() {
+                    info!(%revision, "configuration matches the adopted one again");
+                }
+                self.health.set_config_problem(None);
+            }
+            ConfigOutcome::Mismatch { stored_revision, stored_protocol } => {
+                let problem = format!(
+                    "local configuration revision {revision} (protocol {PROTOCOL_VERSION}) differs \
+                     from the adopted revision {stored_revision} (protocol {stored_protocol}); use \
+                     the shared configuration, or restart one replica with --adopt-config"
+                );
+                if self.health.config_problem().as_ref() != Some(&problem) {
+                    error!(%problem, "configuration mismatch; this replica will not mutate");
+                }
+                self.health.set_config_problem(Some(problem));
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// `true` while this replica must not perform authoritative mutations.
+    pub fn config_blocked(&self) -> bool {
+        self.health.config_problem().is_some()
+    }
+
+    /// The local observation, or a fresher shared one published by another
+    /// replica. Shared observations are used for status only, never to act.
+    pub fn observed(&self, slot: &WorkerSlot<W>) -> WorkerState {
+        let local = slot.state();
+        let stale_after = self.settings.stale_after();
+        if local.trustworthy(stale_after)
+            || !matches!(local.verification, Verification::Verified | Verification::Pending(_))
+        {
+            return local;
+        }
+        self.shared.state_for(&slot.id, &local, stale_after).unwrap_or(local)
     }
 
     fn intent_committed(&self) {
@@ -511,7 +627,7 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
 
     fn worker_state(&self, record: &PipelineRecord) -> Option<WorkerState> {
         let assignment = record.assignment.as_ref()?;
-        self.fleet.get(&assignment.worker_id).map(|slot| slot.state())
+        self.fleet.get(&assignment.worker_id).map(|slot| self.observed(slot))
     }
 
     pub fn assess(&self, record: &PipelineRecord, worker: Option<&WorkerState>) -> Assessment {
@@ -541,9 +657,12 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             .placement
             .resources(&definition.source_profile, &definition.options, &resource_request)
             .map_err(ServiceError::InvalidResources)?;
-        let (created, record) = match self.store.create(definition, Some(resources)).await? {
-            Created::New(record) => (true, record),
-            Created::Existing(record) => (false, record),
+        let applied =
+            self.commit(Mutation::Create { definition, resources: Some(resources) }).await?;
+        let (created, record) = match applied {
+            Applied::Created(Created::New(record)) => (true, record),
+            Applied::Created(Created::Existing(record)) => (false, record),
+            other => return Err(unexpected(&other)),
         };
         if created {
             let r = record.resources.as_ref();
@@ -568,7 +687,13 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             .placement
             .resources(&d.source_profile, &d.options, &request)
             .map_err(ServiceError::InvalidResources)?;
-        let change = self.store.declare_resources(id, &resources).await?;
+        let change = match self
+            .commit(Mutation::Declare { id: id.clone(), resources: resources.clone() })
+            .await?
+        {
+            Applied::Declared(change) => change,
+            other => return Err(unexpected(&other)),
+        };
         if change.changed {
             info!(pipeline_id = %id, source_cluster_id = %resources.source_cluster_id,
                 slot_demand = resources.slot_demand,
@@ -668,8 +793,23 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
         id: &PipelineId,
         desired: DesiredState,
     ) -> Result<IntentView, ServiceError> {
+        self.set_desired_expected(id, desired, None).await
+    }
+
+    /// With `expected_generation`, the change commits only if the pipeline is
+    /// still at that generation: a delayed request cannot override newer intent.
+    pub async fn set_desired_expected(
+        &self,
+        id: &PipelineId,
+        desired: DesiredState,
+        expected_generation: Option<u64>,
+    ) -> Result<IntentView, ServiceError> {
         self.accepting()?;
-        let change = self.store.set_desired(id, desired).await?;
+        let m = Mutation::SetDesired { id: id.clone(), desired, expected_generation };
+        let change = match self.commit(m).await? {
+            Applied::Intent(change) => change,
+            other => return Err(unexpected(&other)),
+        };
         let record = &change.record;
         if change.changed {
             info!(pipeline_id = %id, desired = %desired, generation = record.generation,
@@ -712,7 +852,11 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
                 }
             }
         }
-        let record = self.store.retry(id, expected_generation).await?;
+        let record =
+            match self.commit(Mutation::Retry { id: id.clone(), expected_generation }).await? {
+                Applied::Retried(record) => record,
+                other => return Err(unexpected(&other)),
+            };
         info!(pipeline_id = %id, generation = record.generation, "retry committed");
         self.intent_committed();
         Ok(IntentView {
@@ -737,7 +881,15 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
         if current.assignment.is_none() {
             self.check_compatible(&current, worker_id)?;
         }
-        let change = self.store.assign(id, worker_id, &token).await?;
+        let m = Mutation::Assign {
+            id: id.clone(),
+            worker_id: worker_id.to_owned(),
+            assignment_id: token,
+        };
+        let change = match self.commit(m).await? {
+            Applied::Assigned(change) => change,
+            other => return Err(unexpected(&other)),
+        };
         let assignment = change.record.assignment.clone().expect("assigned");
         if change.changed {
             info!(pipeline_id = %id, %worker_id, assignment_id = %assignment.assignment_id,
@@ -845,7 +997,7 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
                     }
                 }
                 let record = records.as_ref().and_then(|r| r.iter().find(|w| w.id == slot.id));
-                let state = slot.state();
+                let state = self.observed(slot);
                 let account = scheduling::worker_account(
                     &self.placement,
                     &slot.id,
@@ -1026,15 +1178,16 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
                 notes.join("; ")
             )));
         }
-        let (record, changed) = self
-            .store
-            .recover_worker(&Recovery {
-                worker_id: worker_id.to_owned(),
-                expected_incarnation: request.expected_incarnation.clone(),
-                replacement_incarnation: request.replacement_incarnation.clone(),
-                reason: request.reason.clone(),
-            })
-            .await?;
+        let m = Mutation::Recover(Recovery {
+            worker_id: worker_id.to_owned(),
+            expected_incarnation: request.expected_incarnation.clone(),
+            replacement_incarnation: request.replacement_incarnation.clone(),
+            reason: request.reason.clone(),
+        });
+        let (record, changed) = match self.commit(m).await? {
+            Applied::Recovered(record, changed) => (record, changed),
+            other => return Err(unexpected(&other)),
+        };
         if changed {
             warn!(%worker_id, previous = %request.expected_incarnation,
                 replacement = %request.replacement_incarnation, reason = %request.reason,
@@ -1057,7 +1210,8 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
         let reconciler = self.health.reconciler_running.load(Ordering::SeqCst);
         let scheduler = self.health.scheduler_running.load(Ordering::SeqCst);
         let accepting = self.health.accepting.load(Ordering::SeqCst);
-        let ready = store.is_ok() && reconciler && accepting;
+        let config = self.health.config_problem();
+        let ready = store.is_ok() && reconciler && accepting && config.is_none();
         let stale_after = self.settings.stale_after();
         let workers: BTreeMap<&str, &str> =
             self.fleet.slots().map(|s| (s.id.as_str(), s.state().status(stale_after))).collect();
@@ -1067,6 +1221,10 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             "reconciler": if reconciler { "running" } else { "stopped" },
             "scheduler": if scheduler { "running" } else { "stopped" },
             "accepting_requests": accepting,
+            "config": config.as_deref().unwrap_or("ok"),
+            "config_revision": self.placement.budgets.revision,
+            "replica_id": self.replica_id,
+            "incarnation": self.incarnation,
             "workers": workers,
         });
         (ready, body)
@@ -1185,6 +1343,7 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
             reason: assessment.reason,
             detail: assessment.detail,
             observation_fresh: fresh,
+            observed_via: worker.as_ref().and_then(|w| w.observed_by.clone()),
             observed_incarnation: worker
                 .as_ref()
                 .and_then(|w| w.info.as_ref())
@@ -1262,6 +1421,51 @@ fn previous_state(
         ("clean", notes)
     } else {
         ("uncertain", notes)
+    }
+}
+
+static BOOTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn unexpected(applied: &Applied) -> ServiceError {
+    ServiceError::Store(StoreError::Unavailable(format!("unexpected mutation result {applied:?}")))
+}
+
+/// What is stored with an idempotency key in the commit transaction. The API
+/// replaces it with the full response once that is sent; a replay after a
+/// crash in between answers with this summary and the original status.
+fn summary(applied: &Applied) -> (u16, serde_json::Value) {
+    use serde_json::json;
+    let intent = |r: &PipelineRecord, changed: bool| {
+        json!({ "id": r.id(), "desired_state": r.desired, "generation": r.generation,
+                "changed": changed })
+    };
+    match applied {
+        Applied::Created(Created::New(r)) => (201, json!({ "id": r.id(), "created": true })),
+        Applied::Created(Created::Existing(r)) => (200, json!({ "id": r.id(), "created": false })),
+        Applied::Intent(c) => (if c.changed { 202 } else { 200 }, intent(&c.record, c.changed)),
+        Applied::Retried(r) => (202, intent(r, true)),
+        Applied::Assigned(c) | Applied::Declared(c) => (
+            200,
+            json!({ "id": c.record.id(), "changed": c.changed,
+                    "worker_id": c.record.assignment.as_ref().map(|a| &a.worker_id),
+                    "assignment_id": c.record.assignment.as_ref().map(|a| &a.assignment_id) }),
+        ),
+        Applied::Recovered(w, changed) => (
+            200,
+            json!({ "worker_id": w.id, "authorized_incarnation": w.authorized_incarnation,
+                    "changed": changed }),
+        ),
+        Applied::Handover(h, created) => (
+            if *created { 202 } else { 200 },
+            json!({ "handover_id": h.id, "phase": h.phase, "revision": h.revision }),
+        ),
+        Applied::Advanced(h) => {
+            (200, json!({ "handover_id": h.id, "phase": h.phase, "revision": h.revision }))
+        }
+        Applied::Maintenance(w, changed) => (
+            if w.maintenance { 202 } else { 200 },
+            json!({ "worker_id": w.id, "maintenance": w.maintenance, "changed": changed }),
+        ),
     }
 }
 

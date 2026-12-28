@@ -1,4 +1,4 @@
-# Guarantees and limitations (Milestones 1-5)
+# Guarantees and limitations (Milestones 1-6)
 
 This lists what the worker and the control plane guarantee, how each
 guarantee is tested, and what is explicitly not guaranteed. A claim belongs
@@ -8,6 +8,68 @@ Test ids: `UT-*` (M2) are in `crates/controller/tests/reconcile.rs`, `DB-01..06`
 in `crates/store/tests/pg.rs`, `DB-07..10` in
 `crates/controller/tests/api_pg.rs`, and `IT-*` (M2) in
 `crates/controller/tests/e2e.rs`. M1 ids refer to `crates/worker/tests`.
+
+## Highly available control plane (M6)
+
+Test ids:
+- `u*`, `c19`, `e06`, `e08`, `u10_c23`, `u12`: `crates/controller/tests/m6.rs` (several in-process replicas on one store).
+- `m6_c*` (pg): `crates/store/tests/pg.rs` (real PostgreSQL, two connection pools).
+- `m6_c01_c03`, `m6_config_mismatch_*`: `crates/controller/tests/api_pg.rs` (two HTTP replicas on one database).
+- `e01`..`e14`, `m01`: `crates/controller/tests/e2e_m6.rs` (three `ro-controller` processes, the proxy, real workers, ETL and ClickHouse; crashes at `RO_FAULT` seams).
+
+### Guaranteed (and tested)
+
+- **One mutation per key.** The same `Idempotency-Key` through two replicas at once commits once; the other gets the stored answer with `idempotent-replayed: true` (pg `m6_c01_c02`, api_pg `m6_c01_c03`).
+- **Key reuse is refused.** The same key with another body gets 409 `idempotency_key_reused`. No key gets 428 (api_pg `m6_c01_c03`).
+- **Lost responses are safe.** A retry after a commit returns the original outcome; the generation does not move. An old key after a newer intent returns history and changes nothing (`m6_c03_c05`).
+- **Conditional intents serialize.** `expected_generation` on start and stop: one wins, the other gets 409 `stale_intent` (`m6_c04`).
+- **One command per step.** Replicas planning the same step share one immutable row; another payload is refused (`u01`, `u02`, pg `m6_c14_c17`).
+- **Escape is sticky.** A claim sets `may_have_escaped` before any send. Supersession racing a claim never clears it (pg `m6_c15`). A trigger refuses to clear it or reopen a superseded command.
+- **Claims are reclaimed, not trusted.** An expired claim is taken by another replica with a higher attempt. The older attempt's result is kept as `late_result` and changes nothing (pg `m6_c18_u11`, `e03`, `e04`).
+- **Uncertain delivery yields one run.** A start sent twice (two replicas, a lost reply, a crash after send) admits one run (`u03`, `c19`, `e05`).
+- **Stale sends are harmless.** A paused replica's old start, sent after another replica's stop, is refused by the worker's barrier. The unit is released only after the stop is observed (`u05`, `e06`).
+- **Failures stay terminal.** A duplicate start after a terminal failure does not restart (`u04`).
+- **Ordered observations.** Shared snapshots are kept only for the authorized incarnation and a higher sequence (pg `m6_c22_c23`).
+- **Sticky recovery blocker.** An unexpected incarnation blocks the worker for every replica until `recover` (`u10_c23`, pg `m6_c22_c23`).
+- **Old assignments lose their commands.** Cutover supersedes the old assignment's pending commands; an unsent retirement becomes `superseded_unsent` (pg `m6_c24`).
+- **Config revision guards allocation.** A placement or admission planned under another revision is refused (pg `m6_c25`). A replica with another revision is unready and refuses mutations (api_pg `m6_config_mismatch_*`).
+- **Whole-transaction retry.** Injected serialization failures and deadlocks are retried with no partial effect (pg `m6_c26`).
+- **Conservative migration.** M5 dispatches and retirements become possibly escaped commands (pg `m6_c28`).
+- **Shutdown is local.** A stopping replica sends nothing, keeps intent and releases its claims (`u12`, `e14`).
+- **Shared state across replicas.** Any replica reports the same state and run; another replica finishes work after a kill, including a handover killed twice (`e01_e02`, `e09`).
+- **Replication does not need controllers.** One replica cut off from the database, all replicas stopped, or the database down: running pipelines keep delivering and no mutation is acknowledged (`e07_e12`, `e11`).
+- **Shared observation on a partial partition.** A replica that cannot reach a worker sends nothing and reports the newest shared snapshot with `observed_via` (`e08`).
+
+### Covered by earlier tests (unchanged code paths, now shared by all replicas)
+
+| M6 id | Test |
+| --- | --- |
+| U06 | `m4_c07_stop_during_an_ambiguous_start_keeps_the_unit_until_the_barrier` (placement.rs) |
+| U07 | `m5_w05_late_starts_with_any_intent_generation_are_refused` (agent.rs) |
+| U08 | `m5_e12_round_trip_a_b_a_uses_fresh_assignments` (handover.rs) |
+| U09 | `c08_empty_inventory_with_a_start_in_flight_needs_the_stop_barrier`, `c10_failed_poll_is_stale_at_once_and_replaces_nothing` (distributed.rs) |
+| C06 | `c02_concurrent_assignment_to_different_workers` (distributed.rs), pg `m4_c03`, `m4_c04` |
+| C07 | pg `m4_c01_concurrent_placements_claim_the_last_worker_units` |
+| C08 | pg `m4_c02_placements_on_different_workers_share_the_last_source_quota` |
+| C09 | pg `m5_c05_holds_compete_for_the_last_unit_and_count_as_executions` |
+| C10 | pg `m5_c02_concurrent_requests_leave_one_active_handover` |
+| C11 | pg `m5_c07_cancel_and_retirement_dispatch_serialize` |
+| C12 | pg `m5_c14_cutover_transfers_authority_and_accounting_atomically` |
+| C13 | `m5_c23_origin_recovery_gives_a_frozen_assignment_no_authority` (handover.rs) |
+| C16 | `c12_store_failure_before_dispatch_commit_sends_nothing` (distributed.rs) |
+| C20 | `m5_c15_c26_store_failures_never_send_or_cut_over_from_stale_state` (handover.rs), DB-09 |
+| C21 | `m4_c07_stop_during_an_ambiguous_start_keeps_the_unit_until_the_barrier` (placement.rs) |
+| C27 | `m4_c22_a_blocked_prefix_does_not_starve_later_work` (placement.rs) |
+| E10 | `e07_management_partition_keeps_replicating_and_never_takes_over` (e2e_m5.rs). Each replica runs the same path, so the count does not change it. |
+| E13 | M5 `e13_drain_moves_every_binding_and_blocks_new_placement` (e2e_m5.rs) |
+
+### Not guaranteed (M6)
+
+- **Management availability without the store.** The database is a single point of failure for management. Replication is not affected.
+- **The local proxy.** `ro-controller proxy` is one process and a demo. Use a real load balancer probing `/readyz`.
+- **A fixed recovery time.** Recovery of a claimed command waits for `claim_ttl_ms` (default 10 s). Measured times are in the README; they are observations, not promises.
+- **Authentication.** The API and gRPC endpoints still have none.
+- **Mixed configurations.** All replicas must run the same configuration revision; a replica with another one does not mutate.
 
 ## Handover and recovery (M5)
 

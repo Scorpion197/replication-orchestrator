@@ -144,6 +144,35 @@ pub struct ControllerSettings {
     /// Handovers advanced concurrently in one pass.
     #[serde(default = "default_concurrency")]
     pub handover_concurrency: usize,
+    /// Name of this replica in diagnostics; each boot also gets a fresh
+    /// incarnation. Defaults to `controller`.
+    #[serde(default)]
+    pub replica_id: Option<String>,
+    /// How long a delivery claim excludes other senders. Longer than an RPC.
+    #[serde(default = "default_claim_ttl")]
+    pub claim_ttl_ms: u64,
+    /// Controller heartbeat and shared-observation refresh.
+    #[serde(default = "default_heartbeat")]
+    pub heartbeat_interval_ms: u64,
+    /// Outbox supersession sweep.
+    #[serde(default = "default_outbox_interval")]
+    pub outbox_interval_ms: u64,
+    /// Mutations without an `Idempotency-Key` header are refused with 428.
+    #[serde(default = "default_true")]
+    pub require_idempotency_key: bool,
+}
+
+fn default_claim_ttl() -> u64 {
+    10_000
+}
+fn default_heartbeat() -> u64 {
+    2_000
+}
+fn default_outbox_interval() -> u64 {
+    5_000
+}
+fn default_true() -> bool {
+    true
 }
 
 fn default_handover_interval() -> u64 {
@@ -208,6 +237,11 @@ impl Default for ControllerSettings {
             poll_backoff_max_ms: default_poll_backoff_max(),
             handover_interval_ms: default_handover_interval(),
             handover_concurrency: default_concurrency(),
+            replica_id: None,
+            claim_ttl_ms: default_claim_ttl(),
+            heartbeat_interval_ms: default_heartbeat(),
+            outbox_interval_ms: default_outbox_interval(),
+            require_idempotency_key: true,
         }
     }
 }
@@ -238,6 +272,22 @@ impl ControllerSettings {
 
     pub fn rpc_timeout(&self) -> Duration {
         Duration::from_millis(self.rpc_timeout_ms)
+    }
+
+    pub fn claim_ttl(&self) -> Duration {
+        Duration::from_millis(self.claim_ttl_ms)
+    }
+
+    pub fn heartbeat_interval(&self) -> Duration {
+        Duration::from_millis(self.heartbeat_interval_ms)
+    }
+
+    pub fn outbox_interval(&self) -> Duration {
+        Duration::from_millis(self.outbox_interval_ms)
+    }
+
+    pub fn replica_name(&self) -> &str {
+        self.replica_id.as_deref().unwrap_or("controller")
     }
 
     /// An observation older than this is not acted on.
@@ -328,6 +378,26 @@ impl AppConfig {
             "must be between 50 and 60000",
         );
         check(
+            c.claim_ttl_ms > c.rpc_timeout_ms * 2 && c.claim_ttl_ms <= 300_000,
+            "controller.claim_ttl_ms",
+            "must exceed twice rpc_timeout_ms and be at most 300000",
+        );
+        check(
+            (100..=60_000).contains(&c.heartbeat_interval_ms),
+            "controller.heartbeat_interval_ms",
+            "must be between 100 and 60000",
+        );
+        check(
+            (100..=600_000).contains(&c.outbox_interval_ms),
+            "controller.outbox_interval_ms",
+            "must be between 100 and 600000",
+        );
+        check(
+            c.replica_id.as_deref().is_none_or(valid_worker_id),
+            "controller.replica_id",
+            "must be 1-63 characters of [a-z0-9_-], starting with a letter or digit",
+        );
+        check(
             (1..=100).contains(&c.unreachable_after),
             "controller.unreachable_after",
             "must be between 1 and 100",
@@ -400,7 +470,34 @@ impl AppConfig {
             .map(|(id, _)| id.as_str())
     }
 
-    /// Budgets as configured, with a revision that changes with any value.
+    /// Fingerprint of everything replicas must agree on: roster, profiles,
+    /// source clusters and budgets. Secret values are not part of it.
+    pub fn config_revision(&self) -> String {
+        let roster: Vec<String> = self
+            .workers
+            .iter()
+            .map(|w| {
+                format!(
+                    "{}|{}|{}|{:?}|{:?}|{:?}",
+                    w.id, w.endpoint, w.max_executions, w.sources, w.destinations, w.states
+                )
+            })
+            .collect();
+        let clusters: Vec<String> = self
+            .source_clusters
+            .iter()
+            .map(|(id, c)| format!("{id}|{}|{:?}", c.managed_slot_budget, c.profiles))
+            .collect();
+        // FNV-1a over a canonical rendering: stable across runs and builds.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let text = format!("{roster:?}{clusters:?}{:?}", self.profiles);
+        for byte in text.bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("{hash:016x}")
+    }
+
+    /// Budgets as configured, with the configuration revision.
     pub fn budgets(&self) -> ro_store::Budgets {
         let sources: BTreeMap<String, u32> = self
             .source_clusters
@@ -409,12 +506,7 @@ impl AppConfig {
             .collect();
         let workers: BTreeMap<String, u32> =
             self.workers.iter().map(|w| (w.id.clone(), w.max_executions)).collect();
-        // FNV-1a over a canonical rendering: stable across runs and builds.
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in format!("{sources:?}{workers:?}").bytes() {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-        ro_store::Budgets { revision: format!("{hash:016x}"), sources, workers }
+        ro_store::Budgets { revision: self.config_revision(), sources, workers }
     }
 
     /// Secrets the controller itself needs. Profile secrets are resolved only

@@ -305,3 +305,114 @@ fn pipe(id: &str) -> support::Pipe {
         west: false,
     }
 }
+
+/// A replica over its own connection pool, configured with `revision`.
+async fn replica(
+    app: &App,
+    revision: &str,
+) -> (
+    ControlPlane<PgStore, Remote>,
+    Client,
+    std::sync::Arc<ro_controller::Controller<PgStore, Remote>>,
+) {
+    let roster = roster(&["worker-a", "worker-b"]);
+    let mut placement = fleet::placement(&roster, 1_000);
+    placement.budgets.revision = revision.into();
+    let store = app.db.store(env().orch_port).await;
+    let controller = fleet::build(store, &roster, &app.remotes, placement);
+    let plane = ControlPlane::start(
+        std::sync::Arc::clone(&controller),
+        PlaneOptions { listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))), reconcile: false },
+    )
+    .await
+    .unwrap();
+    let client = Client::new(format!("http://{}", plane.local_addr().unwrap()));
+    (plane, client, controller)
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m6_c01_c03_one_key_through_two_replicas_is_one_mutation() {
+    let app = App::new("m6_keys").await;
+    let (pa, a, _) = replica(&app, "test").await;
+    let (pb, b, _) = replica(&app, "test").await;
+    assert_eq!(a.post("/v1/pipelines", Some(body("orders"))).await.0, 201);
+    let path = "/v1/pipelines/orders/start";
+
+    let ((x, rx), (y, ry)) = tokio::join!(
+        a.post_with_headers(path, None, Some("start-1")),
+        b.post_with_headers(path, None, Some("start-1")),
+    );
+    assert_eq!((x.0, y.0), (202, 202), "{x:?} {y:?}");
+    assert!(rx ^ ry, "exactly one replica applied, the other replayed");
+    let ((again, replayed), _) = (b.post_with_headers(path, None, Some("start-1")).await, ());
+    assert!(replayed);
+    assert_eq!(again, if rx { y.clone() } else { x.clone() }, "the original response");
+    let (_, view) = a.get("/v1/pipelines/orders").await;
+    assert_eq!(view["generation"], 2, "one generation for one key");
+
+    let reuse =
+        a.post_keyed(path, Some(json!({ "expected_generation": 9 })), Some("start-1")).await;
+    assert_eq!((reuse.0, reuse.1["error"]["code"].as_str()), (409, Some("idempotency_key_reused")));
+    let unkeyed = a.post_keyed("/v1/pipelines/orders/stop", None, None).await;
+    assert_eq!(
+        (unkeyed.0, unkeyed.1["error"]["code"].as_str()),
+        (428, Some("idempotency_key_required"))
+    );
+    let stale =
+        b.post("/v1/pipelines/orders/stop", Some(json!({ "expected_generation": 1 }))).await;
+    assert_eq!((stale.0, stale.1["error"]["code"].as_str()), (409, Some("stale_intent")));
+    let ok = b.post("/v1/pipelines/orders/stop", Some(json!({ "expected_generation": 2 }))).await;
+    assert_eq!((ok.0, ok.1["generation"].as_u64()), (202, Some(3)));
+    // The old start retried after the newer stop: historical answer, no new intent.
+    let (old, replayed) = a.post_with_headers(path, None, Some("start-1")).await;
+    assert!(replayed && old.0 == 202);
+    assert_eq!(a.get("/v1/pipelines/orders").await.1["desired_state"], "stopped");
+
+    let listed = support::wait_until(Duration::from_secs(5), || async {
+        a.get("/v1/controllers").await.1["controllers"].as_array().is_some_and(|c| c.len() == 2)
+    })
+    .await;
+    assert!(listed, "both replicas registered");
+    pa.stop().await;
+    pb.stop().await;
+    app.db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m6_config_mismatch_makes_a_replica_unready_until_explicit_adoption() {
+    let app = App::new("m6_config").await;
+    let (pa, a, _) = replica(&app, "rev-1").await;
+    assert!(config_ok(&a).await);
+    let (pb, b, ctl_b) = replica(&app, "rev-2").await;
+    let mismatch = support::wait_until(Duration::from_secs(5), || async {
+        b.get("/readyz").await.1["config"].as_str().is_some_and(|c| c.contains("rev-1"))
+    })
+    .await;
+    assert!(mismatch, "{:?}", b.get("/readyz").await);
+    assert_eq!(b.get("/readyz").await.1["ready"], false);
+    let refused = b.post("/v1/pipelines", Some(body("orders"))).await;
+    assert_eq!((refused.0, refused.1["error"]["code"].as_str()), (503, Some("config_mismatch")));
+    assert_eq!(a.post("/v1/pipelines", Some(body("orders"))).await.0, 201);
+
+    // An explicit adoption moves the shared revision; the other replica notices.
+    ctl_b.adopt_config(true).await.unwrap();
+    assert!(config_ok(&b).await);
+    let stale = support::wait_until(Duration::from_secs(6), || async {
+        a.get("/readyz").await.1["config"].as_str().is_some_and(|c| c.contains("rev-2"))
+    })
+    .await;
+    assert!(stale, "replica with the replaced revision becomes unready");
+    pa.stop().await;
+    pb.stop().await;
+    app.db.drop_db().await;
+}
+
+/// Waits until the replica reports a compatible configuration.
+async fn config_ok(client: &Client) -> bool {
+    support::wait_until(Duration::from_secs(5), || async {
+        client.get("/readyz").await.1["config"] == "ok"
+    })
+    .await
+}

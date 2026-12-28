@@ -1,4 +1,4 @@
-//! PostgreSQL store tests (DB-01..DB-06). Each test uses its own throwaway
+//! PostgreSQL store tests (DB-01..DB-06, M4/M5 C-series, M6 C01..C28). Each test uses its own throwaway
 //! database on the compose `orchestration-db` service.
 //!
 //! Run: docker compose up -d --wait orchestration-db
@@ -9,11 +9,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use futures_util::future::join_all;
 use ro_common::{EtlPipelineId, PipelineId, RuntimeOptions, Secret};
 use ro_store::{
-    Admission, AdmitOutcome, Advance, AllocationRejection, AssignRejection, AssignmentOrigin,
-    Budgets, Catalog, Created, Cutover, DesiredState, Dispatch, FailureMarker, HandoverMode,
-    HandoverPhase, HandoverRecord, HandoverRejection, HandoverRequest, IdentityConflict, PgStore,
-    PipelineDefinition, PlaceOutcome, Placement, Recovery, Resources, RetryRejection, StoreError,
-    StoreSettings, TargetReservation,
+    Admission, AdmitOutcome, Advance, AllocationRejection, Applied, AssignRejection,
+    AssignmentOrigin, AttemptResult, Budgets, Catalog, Claim, ClaimOutcome, CommandKind,
+    CommandState, ConfigAdoption, ConfigOutcome, Created, Cutover, DesiredState, Dispatch,
+    FailureMarker, HandoverMode, HandoverPhase, HandoverRecord, HandoverRejection, HandoverRequest,
+    IdentityConflict, Keyed, Mutation, NewCommand, ObservationOutcome, ObservationReport, PgStore,
+    PipelineDefinition, PlaceOutcome, Placement, Recovery, RequestKey, Resources, RetryRejection,
+    StoreError, StoreSettings, TargetReservation,
 };
 use sqlx::{Connection, Executor, PgConnection};
 
@@ -119,6 +121,7 @@ fn placement(id: &str, generation: u64, worker: &str) -> Placement {
         assignment_id: format!("{id}-{worker}"),
         incarnation: format!("{worker}-inc"),
         reported_limit: 100,
+        config_revision: "test".into(),
         decision: serde_json::json!({ "worker": worker }),
     }
 }
@@ -481,6 +484,7 @@ async fn db07_bindings_dispatches_and_recovery_are_conditional() {
         incarnation: "inc-1".into(),
         generation: g,
         reported_limit: 4,
+        config_revision: "test".into(),
     };
     assert_eq!(s.admit(&admission).await.unwrap(), AdmitOutcome::Reserved);
     assert_eq!(s.admit(&admission).await.unwrap(), AdmitOutcome::AlreadyReserved);
@@ -655,6 +659,7 @@ async fn m4_c05_stale_placements_and_releases_are_rejected() {
         incarnation: "worker-a-inc".into(),
         generation: g,
         reported_limit: 4,
+        config_revision: "test".into(),
     };
     assert_eq!(s.admit(&admission).await.unwrap(), AdmitOutcome::Reserved);
     assert!(!s.release_execution(&id, aid, stopped).await.unwrap());
@@ -693,6 +698,7 @@ async fn m4_c06_lowered_budgets_keep_reservations_and_block_new_ones() {
         incarnation: "worker-a-inc".into(),
         generation: g,
         reported_limit: 4,
+        config_revision: "test".into(),
     };
     assert!(matches!(
         s.admit(&admission).await.unwrap(),
@@ -785,6 +791,7 @@ async fn m4_c25_undeclared_or_unknown_scopes_fail_closed() {
         incarnation: "inc-a".into(),
         generation: 2,
         reported_limit: 4,
+        config_revision: "test".into(),
     };
     assert!(matches!(
         s.admit(&admission).await.unwrap(),
@@ -1013,6 +1020,7 @@ async fn m5_c14_cutover_transfers_authority_and_accounting_atomically() {
         incarnation: "worker-a-inc".into(),
         generation: g,
         reported_limit: 10,
+        config_revision: "test".into(),
     };
     assert!(matches!(s.admit(&admission).await.unwrap(), AdmitOutcome::Rejected(_)));
     // A stale target incarnation cannot cut over.
@@ -1114,5 +1122,492 @@ async fn m5_c22_recovery_moves_holds_and_maintenance_blocks_new_units() {
     ));
     assert!(s.set_maintenance("worker-b", false, "").await.unwrap().1);
     s.reserve_target(&t).await.unwrap();
+    db.drop_db().await;
+}
+
+// ---- Milestone 6: several controller replicas over one store ----
+
+fn request_key(key: &str, fingerprint: &str, controller: &str) -> RequestKey {
+    RequestKey {
+        scope: "POST /v1/pipelines/p0/stop".into(),
+        key: key.into(),
+        fingerprint: fingerprint.into(),
+        controller: controller.into(),
+    }
+}
+
+fn summary(applied: &Applied) -> (u16, serde_json::Value) {
+    match applied {
+        Applied::Intent(c) => (202, serde_json::json!({ "generation": c.record.generation })),
+        other => (200, serde_json::json!({ "other": format!("{other:?}").len() })),
+    }
+}
+
+fn stop(id: &PipelineId, expected: Option<u64>) -> Mutation {
+    Mutation::SetDesired {
+        id: id.clone(),
+        desired: DesiredState::Stopped,
+        expected_generation: expected,
+    }
+}
+
+fn start_command(id: &PipelineId, generation: u64) -> NewCommand {
+    NewCommand {
+        command_id: format!("{id}-worker-a/worker-a-inc/{generation}/running"),
+        kind: CommandKind::Apply,
+        pipeline_id: id.clone(),
+        assignment_id: format!("{id}-worker-a"),
+        assignment_generation: 1,
+        worker_id: "worker-a".into(),
+        incarnation: "worker-a-inc".into(),
+        generation,
+        intent: Some(DesiredState::Running),
+        handover_id: None,
+        payload: format!("payload-{id}-{generation}").into_bytes(),
+    }
+}
+
+fn claim(command: &NewCommand, controller: &str, seen: u64, ttl_ms: u64) -> Claim {
+    Claim {
+        command_id: command.command_id.clone(),
+        controller: controller.into(),
+        ttl: std::time::Duration::from_millis(ttl_ms),
+        seen_sequence: seen,
+        payload: Some(command.payload.clone()),
+    }
+}
+
+fn finished(command: &NewCommand, attempt: u32, controller: &str) -> AttemptResult {
+    AttemptResult {
+        command_id: command.command_id.clone(),
+        attempt,
+        controller: controller.into(),
+        outcome: "Accepted".into(),
+        retry_after: std::time::Duration::ZERO,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m6_c01_c02_concurrent_requests_with_one_key_commit_once() {
+    let db = TestDb::new().await;
+    let (a, b) = (&db.store, &TestDb::connect(&db.name));
+    let id = placed(a, 1, 4).await.remove(0);
+    let g = a.get(&id).await.unwrap().generation;
+    let (ka, kb) = (request_key("k1", "fp", "ctl-a"), request_key("k1", "fp", "ctl-b"));
+    let (x, y) = tokio::join!(
+        a.mutate(&ka, stop(&id, None), summary),
+        b.mutate(&kb, stop(&id, None), summary),
+    );
+    let (x, y) = (x.unwrap(), y.unwrap());
+    let applied = [&x, &y].iter().filter(|r| matches!(r, Keyed::Applied(_))).count();
+    assert_eq!(applied, 1, "{x:?} {y:?}");
+    let replayed = [x, y].into_iter().find_map(|r| match r {
+        Keyed::Replayed(s) => Some(s),
+        Keyed::Applied(_) => None,
+    });
+    assert_eq!(replayed.unwrap().status, 202);
+    assert_eq!(a.get(&id).await.unwrap().generation, g + 1, "one durable mutation");
+
+    // Same key, another body: one original, a conflict for the other.
+    let (ka, kb) = (request_key("k2", "fp-1", "ctl-a"), request_key("k2", "fp-2", "ctl-b"));
+    let (x, y) = tokio::join!(
+        a.mutate(&ka, stop(&id, None), summary),
+        b.mutate(&kb, stop(&id, None), summary),
+    );
+    let results = [x, y];
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+    assert!(results.iter().any(|r| matches!(r, Err(StoreError::IdempotencyConflict))));
+    assert_eq!(count(&db, "SELECT count(*) FROM api_requests").await, 2);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m6_c03_c05_lost_response_and_old_retry_replay_the_historical_outcome() {
+    let db = TestDb::new().await;
+    let (a, b) = (&db.store, &TestDb::connect(&db.name));
+    let id = placed(a, 1, 4).await.remove(0);
+    let key = request_key("stop-1", "fp", "ctl-a");
+    let Keyed::Applied(applied) = a.mutate(&key, stop(&id, None), summary).await.unwrap() else {
+        panic!("first request applies");
+    };
+    let Applied::Intent(change) = *applied else { panic!("an intent change") };
+    let g = change.record.generation;
+    // The response was lost; the client retries through another replica.
+    let retry = request_key("stop-1", "fp", "ctl-b");
+    let Keyed::Replayed(stored) = b.mutate(&retry, stop(&id, None), summary).await.unwrap() else {
+        panic!("retry replays");
+    };
+    assert_eq!((stored.status, stored.controller.as_str()), (202, "ctl-a"));
+    assert_eq!(stored.body["generation"], g);
+    a.record_response(&key, 202, &serde_json::json!({ "full": true })).await.unwrap();
+    assert_eq!(b.stored_response(&retry).await.unwrap().unwrap().body["full"], true);
+
+    // A newer intent commits; an old retry does not reapply the stop.
+    let start = Mutation::SetDesired {
+        id: id.clone(),
+        desired: DesiredState::Running,
+        expected_generation: None,
+    };
+    b.mutate(&request_key("start-1", "fp", "ctl-b"), start, summary).await.unwrap();
+    let again = a.mutate(&key, stop(&id, None), summary).await.unwrap();
+    assert!(matches!(again, Keyed::Replayed(_)));
+    let r = a.get(&id).await.unwrap();
+    assert_eq!((r.desired, r.generation), (DesiredState::Running, g + 1));
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m6_c04_distinct_conditional_intents_serialize_by_generation() {
+    let db = TestDb::new().await;
+    let (a, b) = (&db.store, &TestDb::connect(&db.name));
+    let id = placed(a, 1, 4).await.remove(0);
+    let g = a.get(&id).await.unwrap().generation;
+    let start = Mutation::SetDesired {
+        id: id.clone(),
+        desired: DesiredState::Running,
+        expected_generation: Some(g),
+    };
+    let (x, y) = tokio::join!(a.apply(stop(&id, Some(g))), b.apply(start));
+    let stopped = matches!(&x, Ok(Applied::Intent(c)) if c.changed);
+    assert!(stopped, "{x:?}");
+    match y {
+        // Start first: a no-op at g, then the stop at g still applies.
+        Ok(Applied::Intent(c)) => assert!(!c.changed),
+        Err(StoreError::StaleIntent { expected, current }) => {
+            assert_eq!((expected, current), (g, g + 1))
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(a.get(&id).await.unwrap().generation, g + 1);
+    let late = a.apply(stop(&id, Some(g))).await;
+    assert!(matches!(late, Err(StoreError::StaleIntent { .. })), "{late:?}");
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m6_c14_c17_replicas_share_one_command_and_any_can_claim_it() {
+    let db = TestDb::new().await;
+    let (a, b) = (&db.store, &TestDb::connect(&db.name));
+    let id = placed(a, 1, 4).await.remove(0);
+    let g = a.get(&id).await.unwrap().generation;
+    let command = start_command(&id, g);
+    let (x, y) = tokio::join!(a.prepare_command(&command), b.prepare_command(&command));
+    assert_eq!(x.unwrap(), y.unwrap());
+    let other = NewCommand { payload: b"different".to_vec(), ..command.clone() };
+    assert!(matches!(a.prepare_command(&other).await, Err(StoreError::CommandConflict(_))));
+    assert_eq!(count(&db, "SELECT count(*) FROM commands").await, 1);
+    // A prepared and crashed before claiming: B claims the same record.
+    let ClaimOutcome::Claimed(c) =
+        b.claim_command(&claim(&command, "ctl-b", 1, 5_000)).await.unwrap()
+    else {
+        panic!("claimable");
+    };
+    assert_eq!((c.attempt, c.may_have_escaped, c.claimed_by.as_deref()), (1, true, Some("ctl-b")));
+    let marker = count(
+        &db,
+        &format!("SELECT count(*) FROM dispatches WHERE command_id = '{}'", command.command_id),
+    )
+    .await;
+    assert_eq!(marker, 1, "the M3 may-have-escaped marker commits with the claim");
+    // A re-prepare after an unknown commit outcome finds the same record.
+    assert_eq!(a.prepare_command(&command).await.unwrap().state, CommandState::Claimed);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m6_c15_claim_and_supersession_race_keeps_escape_sticky() {
+    let db = TestDb::new().await;
+    let (a, b) = (&db.store, &TestDb::connect(&db.name));
+    let ids = placed(a, 6, 4).await;
+    for id in &ids {
+        let g = a.get(id).await.unwrap().generation;
+        let command = start_command(id, g);
+        a.prepare_command(&command).await.unwrap();
+        let request = claim(&command, "ctl-a", 1, 5_000);
+        let claiming = a.claim_command(&request);
+        let superseding = async {
+            b.set_desired(id, DesiredState::Stopped).await.unwrap();
+            b.supersede_stale_commands().await.unwrap()
+        };
+        let (claimed, _) = tokio::join!(claiming, superseding);
+        let state = b.commands(Some(id), false, 10).await.unwrap().remove(0);
+        match claimed.unwrap() {
+            ClaimOutcome::Claimed(_) => {
+                assert!(state.may_have_escaped && state.attempt == 1, "{state:?}");
+                // Its result is recorded, then the sweep supersedes it as escaped.
+                assert!(a.finish_attempt(&finished(&command, 1, "ctl-a")).await.unwrap());
+                b.supersede_stale_commands().await.unwrap();
+                let after = b.commands(Some(id), false, 10).await.unwrap().remove(0);
+                assert_eq!(after.state, CommandState::Superseded);
+            }
+            ClaimOutcome::Superseded(_) | ClaimOutcome::NotClaimable(_) => {
+                assert_eq!(state.state, CommandState::SupersededUnsent, "{state:?}");
+                assert!(!state.may_have_escaped && state.attempt == 0);
+            }
+        }
+    }
+    let url = format!("postgres://postgres:{ADMIN_PASSWORD}@localhost:{}/{}", port(), db.name);
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    for sql in [
+        "UPDATE commands SET may_have_escaped = false WHERE may_have_escaped",
+        "UPDATE commands SET state = 'ready' WHERE state IN ('superseded', 'superseded_unsent')",
+        "UPDATE commands SET payload = 'x' WHERE payload IS NOT NULL",
+        "UPDATE commands SET attempt = 0 WHERE attempt > 0",
+    ] {
+        assert!(conn.execute(sql).await.is_err(), "{sql}");
+    }
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m6_c18_u11_expired_claim_is_reclaimed_and_the_late_result_kept_as_history() {
+    let db = TestDb::new().await;
+    let (a, b) = (&db.store, &TestDb::connect(&db.name));
+    let id = placed(a, 1, 4).await.remove(0);
+    let command = start_command(&id, a.get(&id).await.unwrap().generation);
+    a.prepare_command(&command).await.unwrap();
+    assert!(matches!(
+        a.claim_command(&claim(&command, "ctl-a", 5, 300)).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    // A pauses. While its claim is live, nobody else sends.
+    let live = b.claim_command(&claim(&command, "ctl-b", 9, 5_000)).await.unwrap();
+    assert!(matches!(live, ClaimOutcome::NotClaimable(_)));
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    // Expired, but a replay still needs a newer observation than A's.
+    let same = b.claim_command(&claim(&command, "ctl-b", 5, 5_000)).await.unwrap();
+    assert!(matches!(same, ClaimOutcome::NotClaimable(_)));
+    let ClaimOutcome::Claimed(c) =
+        b.claim_command(&claim(&command, "ctl-b", 9, 5_000)).await.unwrap()
+    else {
+        panic!("reclaimable after expiry");
+    };
+    assert_eq!((c.attempt, c.claimed_by.as_deref()), (2, Some("ctl-b")));
+    assert!(!a.finish_attempt(&finished(&command, 1, "ctl-a")).await.unwrap(), "late");
+    assert!(b.finish_attempt(&finished(&command, 2, "ctl-b")).await.unwrap());
+    let events: Vec<String> =
+        a.command_events(&command.command_id).await.unwrap().into_iter().map(|e| e.event).collect();
+    assert_eq!(events, ["claimed", "claimed", "late_result", "result"]);
+    let stats = a.outbox_stats().await.unwrap();
+    assert_eq!((stats.awaiting_observation, stats.claimed), (1, 0));
+    db.drop_db().await;
+}
+
+fn report(incarnation: &str, sequence: u64) -> ObservationReport {
+    ObservationReport {
+        worker_id: "worker-a".into(),
+        incarnation: incarnation.into(),
+        sequence,
+        sampled_ago: std::time::Duration::from_millis(5),
+        controller: "ctl-a".into(),
+        info: vec![1],
+        inventory: vec![2],
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m6_c22_c23_observations_are_ordered_and_the_recovery_blocker_is_sticky() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    let ids = placed(s, 1, 4).await;
+    let ok = ObservationOutcome::Accepted;
+    assert_eq!(s.publish_observation(&report("worker-a-inc", 5)).await.unwrap(), ok);
+    let stale = ObservationOutcome::Stale { stored_sequence: 5 };
+    assert_eq!(s.publish_observation(&report("worker-a-inc", 3)).await.unwrap(), stale);
+    assert_eq!(s.publish_observation(&report("worker-a-inc", 5)).await.unwrap(), stale);
+    assert_eq!(s.publish_observation(&report("worker-a-inc", 6)).await.unwrap(), ok);
+    let refused = ObservationOutcome::NotAuthorized;
+    assert_eq!(s.publish_observation(&report("other", 99)).await.unwrap(), refused);
+    assert_eq!(s.observations().await.unwrap()[0].sequence, 6);
+
+    assert!(!s.block_worker("worker-a", "worker-a-inc", "ctl-a").await.unwrap(), "not for itself");
+    assert!(s.block_worker("worker-a", "worker-a-new", "ctl-a").await.unwrap());
+    assert!(s.block_worker("worker-a", "third", "ctl-b").await.unwrap());
+    let w = s.workers().await.unwrap().into_iter().find(|w| w.id == "worker-a").unwrap();
+    assert_eq!(w.blocked_incarnation.as_deref(), Some("worker-a-new"), "first blocker kept");
+    // Nothing from the old incarnation counts while blocked.
+    assert_eq!(s.publish_observation(&report("worker-a-inc", 7)).await.unwrap(), refused);
+    let command = start_command(&ids[0], s.get(&ids[0]).await.unwrap().generation);
+    s.prepare_command(&command).await.unwrap();
+    let blocked = s.claim_command(&claim(&command, "ctl-a", 7, 5_000)).await.unwrap();
+    assert!(matches!(blocked, ClaimOutcome::NotClaimable(_)));
+    s.create(definition("late"), Some(resources(1))).await.unwrap();
+    let late = PipelineId::new("late").unwrap();
+    let g = s.set_desired(&late, DesiredState::Running).await.unwrap().record.generation;
+    let outcome = s.place(&placement("late", g, "worker-a")).await.unwrap();
+    assert!(matches!(outcome, PlaceOutcome::Rejected(AllocationRejection::NotAuthorized)));
+
+    let recovery = Recovery {
+        worker_id: "worker-a".into(),
+        expected_incarnation: "worker-a-inc".into(),
+        replacement_incarnation: "worker-a-new".into(),
+        reason: "old process verified gone".into(),
+    };
+    s.recover_worker(&recovery).await.unwrap();
+    let w = s.workers().await.unwrap().into_iter().find(|w| w.id == "worker-a").unwrap();
+    assert!(w.blocked_incarnation.is_none());
+    assert_eq!(s.publish_observation(&report("worker-a-new", 1)).await.unwrap(), ok);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m6_c24_cutover_supersedes_the_old_assignments_pending_commands() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    let id = placed(s, 1, 4).await.remove(0);
+    let command = start_command(&id, s.get(&id).await.unwrap().generation);
+    s.prepare_command(&command).await.unwrap();
+    s.claim_command(&claim(&command, "ctl-a", 1, 5_000)).await.unwrap();
+    s.finish_attempt(&finished(&command, 1, "ctl-a")).await.unwrap();
+    let h = origin_safe(s, &id, "move").await;
+    let retire = s.commands(Some(&id), false, 10).await.unwrap();
+    let retire = retire.iter().find(|c| c.kind == CommandKind::Retire).unwrap();
+    assert_eq!(retire.state, CommandState::SupersededUnsent, "never sent: final and unsent");
+    let cutover = Cutover {
+        handover_id: h.id.clone(),
+        revision: h.revision,
+        new_assignment_id: "p0-worker-b".into(),
+        target_incarnation: "worker-b-inc".into(),
+    };
+    s.cutover(&cutover).await.unwrap();
+    let old = s.commands(Some(&id), false, 10).await.unwrap();
+    let old = old.iter().find(|c| c.command_id == command.command_id).unwrap();
+    assert_eq!(old.state, CommandState::Superseded);
+    // A late attempt result cannot reopen it; a replay claim is refused.
+    assert!(!s.finish_attempt(&finished(&command, 1, "ctl-a")).await.unwrap());
+    let replay = s.claim_command(&claim(&command, "ctl-b", 50, 5_000)).await.unwrap();
+    assert!(matches!(replay, ClaimOutcome::Superseded(_)));
+    let r = s.get(&id).await.unwrap();
+    assert_eq!(r.assignment.unwrap().worker_id, "worker-b");
+    assert_eq!(r.execution_reservation.unwrap().worker_id, "worker-b");
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m6_c25_configuration_revision_guards_allocation() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    running_queue(s, 2, 1, &["worker-a"]).await;
+    let adoption = |revision: &str, replace: bool| ConfigAdoption {
+        budgets: Budgets { revision: revision.into(), ..budgets(10, &[("worker-a", 10)]) },
+        protocol_version: 1,
+        controller: "ctl".into(),
+        replace,
+    };
+    assert_eq!(s.adopt_config(&adoption("r1", false)).await.unwrap(), ConfigOutcome::Adopted);
+    assert_eq!(s.adopt_config(&adoption("r1", false)).await.unwrap(), ConfigOutcome::Matches);
+    let mismatch = s.adopt_config(&adoption("r2", false)).await.unwrap();
+    assert!(
+        matches!(mismatch, ConfigOutcome::Mismatch { ref stored_revision, .. } if stored_revision == "r1")
+    );
+    let g0 = s.get(&PipelineId::new("p0").unwrap()).await.unwrap().generation;
+    let stale = Placement { config_revision: "r2".into(), ..placement("p0", g0, "worker-a") };
+    assert!(matches!(
+        s.place(&stale).await.unwrap(),
+        PlaceOutcome::Rejected(AllocationRejection::Stale { .. })
+    ));
+    let current = Placement { config_revision: "r1".into(), ..placement("p0", g0, "worker-a") };
+    assert!(matches!(s.place(&current).await.unwrap(), PlaceOutcome::Placed(_)));
+    // Explicit adoption replaces the revision and budgets in one transaction.
+    assert_eq!(s.adopt_config(&adoption("r2", true)).await.unwrap(), ConfigOutcome::Adopted);
+    assert_eq!(s.budgets().await.unwrap().revision, "r2");
+    let g1 = s.get(&PipelineId::new("p1").unwrap()).await.unwrap().generation;
+    let old = Placement { config_revision: "r1".into(), ..placement("p1", g1, "worker-a") };
+    assert!(matches!(
+        s.place(&old).await.unwrap(),
+        PlaceOutcome::Rejected(AllocationRejection::Stale { .. })
+    ));
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m6_c26_serialization_failures_and_deadlocks_retry_the_whole_transaction() {
+    let db = TestDb::new().await;
+    let s = &db.store;
+    let id = placed(s, 1, 4).await.remove(0);
+    // Fails the first statement it sees with the configured code; the
+    // sequence is not rolled back with the failed transaction.
+    db.sql(
+        "CREATE TABLE fault (code text NOT NULL); CREATE SEQUENCE fault_seq; \
+         CREATE FUNCTION inject() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF nextval('fault_seq') = 1 THEN \
+           RAISE EXCEPTION 'injected' USING ERRCODE = (SELECT code FROM fault); END IF; \
+         RETURN NEW; END $$; \
+         CREATE TRIGGER inject BEFORE UPDATE ON pipelines FOR EACH ROW EXECUTE FUNCTION inject(); \
+         CREATE TRIGGER inject_requests BEFORE INSERT ON api_requests \
+           FOR EACH ROW EXECUTE FUNCTION inject(); \
+         INSERT INTO fault VALUES ('40001');",
+    )
+    .await
+    .unwrap();
+    let g = s.get(&id).await.unwrap().generation;
+    let before = ro_store::transaction_retries();
+    let change = s.set_desired(&id, DesiredState::Stopped).await.unwrap();
+    assert_eq!(change.record.generation, g + 1, "applied exactly once");
+    assert!(ro_store::transaction_retries() > before);
+
+    db.sql("UPDATE fault SET code = '40P01'; ALTER SEQUENCE fault_seq RESTART;").await.unwrap();
+    let key = request_key("k", "fp", "ctl-a");
+    let start = Mutation::SetDesired {
+        id: id.clone(),
+        desired: DesiredState::Running,
+        expected_generation: None,
+    };
+    assert!(matches!(s.mutate(&key, start, summary).await.unwrap(), Keyed::Applied(_)));
+    let r = s.get(&id).await.unwrap();
+    assert_eq!((r.desired, r.generation), (DesiredState::Running, g + 2));
+    assert_eq!(count(&db, "SELECT count(*) FROM api_requests").await, 1);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose orchestration-db"]
+async fn m6_c28_populated_m5_catalog_migrates_commands_conservatively() {
+    let (db, mut conn) = m3_database().await;
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"));
+    let mut m5 = sqlx::migrate::Migrator::new(dir).await.unwrap();
+    m5.migrations =
+        m5.migrations.iter().filter(|m| m.version <= 4).cloned().collect::<Vec<_>>().into();
+    m5.run(&mut conn).await.unwrap();
+    conn.execute(
+        "INSERT INTO dispatches (pipeline_id, worker_id, incarnation, generation, intent, command_id) \
+           VALUES ('stopped', 'worker-a', 'inc-a', 1, 'running', 'legacy-command'); \
+         INSERT INTO handovers (id, pipeline_id, request_id, request, mode, phase, reason, \
+           origin_worker_id, origin_assignment_id, origin_assignment_generation, \
+           origin_incarnation, retire_command_id) VALUES \
+           ('h-done', 'ambiguous', 'r0', '{}', 'planned', 'completed', 'm5', 'worker-a', \
+            'asg-ambiguous', 1, 'inc-a', 'retire/h-done/asg-ambiguous/inc-a'), \
+           ('h-live', 'running', 'r1', '{}', 'planned', 'retiring_origin', 'm5', 'worker-a', \
+            'asg-running', 1, 'inc-a', 'retire/h-live/asg-running/inc-a');",
+    )
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let commands = s.commands(None, false, 100).await.unwrap();
+    let get = |id: &str| commands.iter().find(|c| c.command_id == id).unwrap().clone();
+    for c in &commands {
+        assert!(c.migrated && c.may_have_escaped && c.attempt == 1, "{c:?}");
+    }
+    assert_eq!(get("asg-running/inc-a/2/running").state, CommandState::AwaitingObservation);
+    assert_eq!(get("legacy-command").state, CommandState::Superseded, "not of the current binding");
+    let live = get("retire/h-live/asg-running/inc-a");
+    assert_eq!((live.kind, live.state), (CommandKind::Retire, CommandState::AwaitingObservation));
+    assert_eq!(get("retire/h-done/asg-ambiguous/inc-a").state, CommandState::Resolved);
+    // The live retirement can still be replayed; the dispatch marker is kept.
+    assert!(s.get(&PipelineId::new("running").unwrap()).await.unwrap().dispatch.is_some());
+    let workers = s.workers().await.unwrap();
+    assert!(workers.iter().all(|w| w.blocked_incarnation.is_none()));
     db.drop_db().await;
 }

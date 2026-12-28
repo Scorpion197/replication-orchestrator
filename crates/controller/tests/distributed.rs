@@ -129,6 +129,7 @@ async fn c06_dispatch_persisted_then_crash_before_or_after_delivery() {
         incarnation: dispatch.incarnation.clone(),
         generation,
         reported_limit: 2,
+        config_revision: "test".into(),
     };
     assert_eq!(h.store.admit(&admission).await.unwrap(), ro_store::AdmitOutcome::Reserved);
     assert!(h.store.record_dispatch(&id, &assignment, &dispatch).await.unwrap());

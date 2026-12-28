@@ -1,10 +1,75 @@
-# Architecture (Milestones 1-5)
+# Architecture (Milestones 1-6)
 
-This document describes what is implemented now. It will change as later
-milestones land. It starts with the newest layer (M5 handover), then M4
-placement, M3 distributed execution and the M2 control plane; the rest
-describes the M1 worker runtime, which is unchanged apart from the small
-additions listed under "Runtime boundary".
+This document describes what is implemented now. It starts with the newest
+layer (M6 replicas), then M5 handover, M4 placement, M3 distributed execution
+and the M2 control plane; the rest describes the M1 worker runtime, which is
+unchanged apart from the small additions listed under "Runtime boundary".
+
+## Highly available control plane (Milestone 6)
+
+```text
+            clients ──► load balancer / ro-controller proxy (probes /readyz)
+                          │            │            │
+                     controller-a  controller-b  controller-c     (identical, no leader)
+                          │  API, reconciler, scheduler, handover, outbox sweep, membership
+                          ▼
+                 orchestration PostgreSQL (the only shared state)
+   intent · bindings · budgets · handovers · commands (outbox) · command_events
+   worker_observations · api_requests · controllers · control_config
+                          │
+          claim ──► send stored bytes ──► worker (gRPC v1) ──► finish attempt
+```
+
+- **Replicas.** `ro-controller run --replica-id <id>` runs every component.
+  Each process has an incarnation `<replica>-<time><pid><n>`. Any number may
+  run at once on one database.
+- **Mutations.** Every API mutation goes through `Controller::commit`. It runs
+  one store transaction that applies the change and records the idempotency
+  key (`crates/controller/src/service.rs`, `crates/store/src/pg/ops.rs`).
+- **Idempotency.** A middleware in `crates/controller/src/api.rs` handles every
+  POST and PUT. It looks up the key first and replays a stored answer.
+  Otherwise it runs the handler with the key in a task-local, so the commit
+  stores it. After a 2xx answer it stores the full body.
+- **Outbox.** `crates/controller/src/outbox.rs::deliver` is the only path to a
+  state-changing worker RPC:
+  1. `prepare_command`: insert the row, or check the existing one matches.
+  2. `claim_command`: one transaction locks the row, re-checks authority, sets
+     `may_have_escaped`, bumps `attempt`, sets the claim and expiry.
+  3. Send exactly the stored bytes.
+  4. `finish_attempt`: write the outcome only if the attempt is still current.
+  - A periodic sweep (`outbox::run`) supersedes commands that lost authority.
+- **Command states.** `ready` → `claimed` → `awaiting_observation` →
+  `resolved` (effect seen). `superseded_unsent` and `superseded` are final.
+  A resolved or awaiting command is claimed again only after a newer worker
+  snapshot and its backoff.
+- **Observations.** Each replica polls each worker itself. A verified
+  snapshot is also published to `worker_observations` (conditional on
+  incarnation and sequence). `membership::run` refreshes a local copy, which
+  the API uses when the local poll is stale. Decisions use only local
+  observations.
+- **Recovery blocker.** An unexpected incarnation sets
+  `workers.blocked_incarnation`. Every allocation, dispatch and claim checks
+  it in its transaction.
+- **Membership.** `membership::run` registers the replica, heartbeats every
+  `heartbeat_interval_ms`, re-checks the configuration revision and marks the
+  replica stopped on exit. The `controllers` table is diagnostics only.
+- **Configuration.** `AppConfig::config_revision()` hashes the roster,
+  clusters and profiles. `control_config` holds the adopted one. A replica
+  with another revision sets `config_problem`: unready, mutations 503,
+  reconciler, scheduler and handover passes skipped.
+- **Transactions.** READ COMMITTED with explicit row locks. `retrying` reruns
+  the whole transaction on 40001/40P01 (3 times) and 23505 (once).
+- **Readiness.** `/readyz` is 200 only with the store reachable, the
+  configuration adopted and the components running. It reports
+  `replica_id`, `incarnation` and `config_revision`.
+- **Shutdown.** SIGTERM stops the API and loops, releases this incarnation's
+  claims, marks the replica stopped and contacts no worker.
+- **Fault seams.** `RO_FAULT=after_claim=abort,before_send=pause:5000,...`
+  (points `after_claim`, `before_send`, `after_send`; actions `abort`, `drop`,
+  `pause:<ms>`). For tests and manual checks only.
+- **Proxy.** `ro-controller proxy --listen <addr> --backends <a,b,c>`
+  (`crates/controller/src/proxy.rs`): round-robin over ready replicas. It
+  cuts open connections to a replica that becomes unready.
 
 ## Handover (Milestone 5)
 

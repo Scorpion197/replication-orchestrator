@@ -2,24 +2,36 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection},
-    http::StatusCode,
+    body::{Body, to_bytes},
+    extract::{Path, Query, Request, State, rejection::JsonRejection},
+    http::{HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use chrono::{DateTime, Utc};
 use ro_common::{ConfigIssue, PipelineId};
 use ro_protocol::WorkerApi;
-use ro_store::{Catalog, DesiredState, IdentityConflict, StoreError};
+use ro_store::{
+    Catalog, CommandRecord, DesiredState, IdentityConflict, RequestKey, StoreError, StoredResponse,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use tracing::error;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tracing::{debug, error};
 
 use crate::{
     handover::{DrainBody, EvidenceBody, HandoverBody},
     profiles::CreatePipeline,
     scheduling::ResourceRequest,
-    service::{Controller, RecoverRequest, ServiceError},
+    service::{Controller, REQUEST, RecoverRequest, ServiceError},
 };
+
+/// Header that makes a mutation safe to retry, through any replica.
+pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
+/// Set on a response replayed from an earlier request with the same key.
+pub const REPLAYED: &str = "idempotent-replayed";
+const MAX_BODY: usize = 1024 * 1024;
 
 type Ctl<S, W> = State<Arc<Controller<S, W>>>;
 
@@ -47,10 +59,119 @@ pub fn router<S: Catalog, W: WorkerApi>(controller: Arc<Controller<S, W>>) -> Ro
         .route("/v1/handovers/{id}", get(get_handover::<S, W>))
         .route("/v1/handovers/{id}/cancel", post(cancel_handover::<S, W>))
         .route("/v1/handovers/{id}/recovery-evidence", post(recovery_evidence::<S, W>))
+        .route("/v1/controllers", get(controllers::<S, W>))
+        .route("/v1/outbox", get(outbox::<S, W>))
+        .route("/v1/outbox/events", get(outbox_events::<S, W>))
         .fallback(|| async {
             ApiError::new(StatusCode::NOT_FOUND, "route_not_found", "no such route")
         })
+        .layer(middleware::from_fn_with_state(Arc::clone(&controller), idempotency::<S, W>))
         .with_state(controller)
+}
+
+/// Binds every POST and PUT to its `Idempotency-Key`. A key that already
+/// committed answers with the stored response, through any replica; the same
+/// key with another body is 409. The mutation and the key commit together.
+async fn idempotency<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !matches!(*request.method(), Method::POST | Method::PUT) {
+        return next.run(request).await;
+    }
+    let key = match request.headers().get(IDEMPOTENCY_KEY).map(HeaderValue::to_str) {
+        None if c.settings.require_idempotency_key => {
+            return ApiError::new(
+                StatusCode::PRECONDITION_REQUIRED,
+                "idempotency_key_required",
+                "send an Idempotency-Key header; retry with the same key after an unknown outcome",
+            )
+            .into_response();
+        }
+        None => return next.run(request).await,
+        Some(Ok(k)) if valid_key(k) => k.to_owned(),
+        Some(_) => {
+            return ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_idempotency_key",
+                "the key must be 1-200 printable ASCII characters",
+            )
+            .into_response();
+        }
+    };
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
+        return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request", "body too large")
+            .into_response();
+    };
+    let request_key = RequestKey {
+        scope: format!("{} {}", parts.method, parts.uri.path()),
+        key,
+        fingerprint: fingerprint(&bytes),
+        controller: c.incarnation.clone(),
+    };
+    match c.store.stored_response(&request_key).await {
+        Ok(Some(stored)) => return replay(stored),
+        Ok(None) => {}
+        Err(err) => return ApiError::from(ServiceError::Store(err)).into_response(),
+    }
+    let request = Request::from_parts(parts, Body::from(bytes));
+    let response = REQUEST.scope(request_key.clone(), next.run(request)).await;
+    if response.headers().contains_key(REPLAYED) || !response.status().is_success() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
+    if let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+        && let Err(err) = c.store.record_response(&request_key, parts.status.as_u16(), &value).await
+    {
+        // The summary stored at commit answers replays instead.
+        debug!(error = %err, "full response not recorded for the idempotency key");
+    }
+    Response::from_parts(parts, Body::from(bytes))
+}
+
+fn valid_key(key: &str) -> bool {
+    (1..=200).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// SHA-256 of the body as canonical JSON (sorted keys, no whitespace).
+fn fingerprint(body: &[u8]) -> String {
+    let canonical = match serde_json::from_slice::<Value>(body) {
+        Ok(value) => canonical(&value).into_bytes(),
+        Err(_) => body.to_vec(),
+    };
+    Sha256::digest(&canonical).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn canonical(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let fields: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}:{}", Value::String(k.clone()), canonical(&map[k])))
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(items) => {
+            format!("[{}]", items.iter().map(canonical).collect::<Vec<_>>().join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn replay(stored: StoredResponse) -> Response {
+    let status = StatusCode::from_u16(stored.status).unwrap_or(StatusCode::OK);
+    let mut response = (status, Json(stored.body)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(REPLAYED, HeaderValue::from_static("true"));
+    if let Ok(v) = HeaderValue::from_str(&stored.controller) {
+        headers.insert("idempotent-original-controller", v);
+    }
+    response
 }
 
 #[derive(Debug)]
@@ -59,11 +180,12 @@ pub struct ApiError {
     code: &'static str,
     message: String,
     issues: Vec<ConfigIssue>,
+    replay: Option<Box<StoredResponse>>,
 }
 
 impl ApiError {
     fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code, message: message.into(), issues: Vec::new() }
+        Self { status, code, message: message.into(), issues: Vec::new(), replay: None }
     }
 }
 
@@ -75,6 +197,9 @@ struct IssueBody<'a> {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(stored) = self.replay {
+            return replay(*stored);
+        }
         let issues: Vec<_> =
             self.issues.iter().map(|i| IssueBody { field: &i.path, message: &i.message }).collect();
         let mut error = json!({ "code": self.code, "message": self.message });
@@ -94,13 +219,36 @@ impl From<ServiceError> for ApiError {
                 code: "invalid_definition",
                 message: "the pipeline definition is invalid".into(),
                 issues,
+                replay: None,
             },
             ServiceError::InvalidResources(issues) => Self {
                 status: S::UNPROCESSABLE_ENTITY,
                 code: "invalid_resource_declaration",
                 message: "the resource declaration is invalid".into(),
                 issues,
+                replay: None,
             },
+            ServiceError::Replayed(stored) => {
+                let mut e = Self::new(S::OK, "replayed", "");
+                e.replay = Some(Box::new(stored));
+                e
+            }
+            ServiceError::ConfigMismatch(reason) => {
+                Self::new(S::SERVICE_UNAVAILABLE, "config_mismatch", reason)
+            }
+            ServiceError::Store(StoreError::IdempotencyConflict) => Self::new(
+                S::CONFLICT,
+                "idempotency_key_reused",
+                "this Idempotency-Key was used with a different request body",
+            ),
+            ServiceError::Store(StoreError::StaleIntent { expected, current }) => Self::new(
+                S::CONFLICT,
+                "stale_intent",
+                format!(
+                    "expected generation {expected}, but the pipeline is at generation {current}; \
+                     read it and decide again"
+                ),
+            ),
             ServiceError::Store(StoreError::ResourcesRejected(reason)) => {
                 Self::new(S::CONFLICT, "resources_rejected", reason)
             }
@@ -230,13 +378,31 @@ async fn create<S: Catalog, W: WorkerApi>(
     Ok((status, Json(view)).into_response())
 }
 
+/// Optional body of start and stop: commit only at this generation.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntentBody {
+    expected_generation: Option<u64>,
+}
+
 async fn intent<S: Catalog, W: WorkerApi>(
     c: &Controller<S, W>,
     id: &str,
     desired: DesiredState,
+    request: Request,
 ) -> Result<Response, ApiError> {
     let id = parse_id(id)?;
-    let view = c.set_desired(&id, desired).await?;
+    let bytes = to_bytes(request.into_body(), MAX_BODY).await.map_err(|_| {
+        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request", "body too large")
+    })?;
+    let body: IntentBody = if bytes.iter().all(u8::is_ascii_whitespace) {
+        IntentBody::default()
+    } else {
+        serde_json::from_slice(&bytes).map_err(|e| {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", strip_quoted(&e.to_string()))
+        })?
+    };
+    let view = c.set_desired_expected(&id, desired, body.expected_generation).await?;
     let status = if view.changed { StatusCode::ACCEPTED } else { StatusCode::OK };
     Ok((status, Json(view)).into_response())
 }
@@ -244,15 +410,17 @@ async fn intent<S: Catalog, W: WorkerApi>(
 async fn start<S: Catalog, W: WorkerApi>(
     State(c): Ctl<S, W>,
     Path(id): Path<String>,
+    request: Request,
 ) -> Result<Response, ApiError> {
-    intent(&c, &id, DesiredState::Running).await
+    intent(&c, &id, DesiredState::Running, request).await
 }
 
 async fn stop<S: Catalog, W: WorkerApi>(
     State(c): Ctl<S, W>,
     Path(id): Path<String>,
+    request: Request,
 ) -> Result<Response, ApiError> {
-    intent(&c, &id, DesiredState::Stopped).await
+    intent(&c, &id, DesiredState::Stopped, request).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -425,4 +593,108 @@ async fn undrain<S: Catalog, W: WorkerApi>(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     Ok(Json(c.undrain(&id).await?).into_response())
+}
+
+async fn controllers<S: Catalog, W: WorkerApi>(State(c): Ctl<S, W>) -> Result<Response, ApiError> {
+    let replicas = c.store.controllers(QUEUE_DEFAULT).await.map_err(ServiceError::from)?;
+    Ok(Json(json!({
+        "this": { "replica_id": c.replica_id, "incarnation": c.incarnation,
+                  "config_revision": c.placement.budgets.revision },
+        "note": "diagnostics only: a listed replica holds no authority",
+        "controllers": replicas,
+    }))
+    .into_response())
+}
+
+#[derive(Debug, Serialize)]
+struct CommandView {
+    command_id: String,
+    kind: &'static str,
+    pipeline_id: PipelineId,
+    assignment_id: String,
+    worker_id: String,
+    incarnation: String,
+    generation: u64,
+    intent: Option<DesiredState>,
+    handover_id: Option<String>,
+    state: String,
+    may_have_escaped: bool,
+    attempt: u32,
+    claimed_by: Option<String>,
+    claim_expires_at: Option<DateTime<Utc>>,
+    observed_sequence: u64,
+    last_outcome: Option<String>,
+    migrated: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<CommandRecord> for CommandView {
+    fn from(c: CommandRecord) -> Self {
+        Self {
+            command_id: c.command_id,
+            kind: c.kind.as_str(),
+            pipeline_id: c.pipeline_id,
+            assignment_id: c.assignment_id,
+            worker_id: c.worker_id,
+            incarnation: c.incarnation,
+            generation: c.generation,
+            intent: c.intent,
+            handover_id: c.handover_id,
+            state: c.state.to_string(),
+            may_have_escaped: c.may_have_escaped,
+            attempt: c.attempt,
+            claimed_by: c.claimed_by,
+            claim_expires_at: c.claim_expires_at,
+            observed_sequence: c.observed_sequence,
+            last_outcome: c.last_outcome,
+            migrated: c.migrated,
+            created_at: c.created_at,
+            updated_at: c.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutboxQuery {
+    pipeline_id: Option<String>,
+    #[serde(default)]
+    all: bool,
+    limit: Option<usize>,
+}
+
+/// Outbox counters and commands, newest first; pending only unless `all=true`.
+async fn outbox<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    query: Result<Query<OutboxQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(query) = query.map_err(|r| {
+        ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", strip_quoted(&r.body_text()))
+    })?;
+    let pipeline = query.pipeline_id.as_deref().map(parse_id).transpose()?;
+    let limit = query.limit.unwrap_or(QUEUE_DEFAULT).clamp(1, QUEUE_MAX);
+    let stats = c.store.outbox_stats().await.map_err(ServiceError::from)?;
+    let commands =
+        c.store.commands(pipeline.as_ref(), !query.all, limit).await.map_err(ServiceError::from)?;
+    let commands: Vec<CommandView> = commands.into_iter().map(Into::into).collect();
+    Ok(Json(json!({ "stats": stats, "commands": commands })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventsQuery {
+    command_id: String,
+}
+
+/// Claims, results and supersession of one command, oldest first.
+async fn outbox_events<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    query: Result<Query<EventsQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(query) = query.map_err(|r| {
+        ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", strip_quoted(&r.body_text()))
+    })?;
+    let events = c.store.command_events(&query.command_id).await.map_err(ServiceError::from)?;
+    Ok(Json(json!({ "command_id": query.command_id, "events": events })).into_response())
 }

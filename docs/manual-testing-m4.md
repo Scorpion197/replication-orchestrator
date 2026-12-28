@@ -114,11 +114,12 @@ curl -sS -X POST http://127.0.0.1:8080/v1/pipelines -H 'Content-Type: applicatio
 
 ## Test 7: lowered budgets
 
-- T4: Ctrl-C. In `config/controller.toml`, set `managed_slot_budget = 2` for pg-west. Start the controller again.
+- T4: Ctrl-C. In `config/controller.toml`, set `managed_slot_budget = 2` for pg-west. Start the controller again with `./scripts/controller.sh --adopt-config`.
+  - Since M6 a changed configuration must be adopted explicitly. Without the flag the controller starts unready with `config_mismatch` and changes nothing.
 - `budgets`: pg-west shows `over_budget=True`. Nothing is stopped.
 - A new west pipeline waits with `condition=waiting_for_source_budget` (reason `source_budget_exceeded`).
 - An existing west binding can still be stopped and started again: it uses its own quota.
-- Set the budget back to 6 and restart the controller: waiting west work is placed without a new `start`.
+- Set the budget back to 6 and restart with `--adopt-config`: waiting west work is placed without a new `start`.
 
 ## Test 8: pipelines from M3 (only on an existing M3 catalog)
 

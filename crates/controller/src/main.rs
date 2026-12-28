@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc,
+    time::Duration,
+};
 
 use ro_common::{EnvSecrets, SecretRef, SecretResolver};
 use ro_controller::{
@@ -6,14 +9,17 @@ use ro_controller::{
 };
 use ro_protocol::GrpcWorker;
 use ro_replication::etl_runtime::prepare_source;
-use ro_store::{PgStore, StoreError};
+use ro_store::{ConfigOutcome, PgStore, StoreError};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 const USAGE: &str = "\
 usage:
-  ro-controller run --config <file>
+  ro-controller run --config <file> [--replica-id <id>] [--listen <addr>] [--adopt-config]
+  ro-controller migrate --config <file>
   ro-controller validate --config <file>
-  ro-controller prepare-source --config <file> --admin-user <role> --admin-password-env <VAR>";
+  ro-controller prepare-source --config <file> --admin-user <role> --admin-password-env <VAR>
+  ro-controller proxy --listen <addr> --backends <addr,addr,...>";
 
 #[derive(Debug, Default)]
 struct Args {
@@ -21,6 +27,10 @@ struct Args {
     config: Option<PathBuf>,
     admin_user: Option<String>,
     admin_password_env: Option<String>,
+    replica_id: Option<String>,
+    listen: Option<SocketAddr>,
+    adopt_config: bool,
+    backends: Vec<SocketAddr>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -32,6 +42,17 @@ fn parse_args() -> Result<Args, String> {
             "--config" => args.config = Some(PathBuf::from(value()?)),
             "--admin-user" => args.admin_user = Some(value()?),
             "--admin-password-env" => args.admin_password_env = Some(value()?),
+            "--replica-id" => args.replica_id = Some(value()?),
+            "--listen" => {
+                args.listen = Some(value()?.parse().map_err(|e| format!("--listen: {e}"))?);
+            }
+            "--adopt-config" => args.adopt_config = true,
+            "--backends" => {
+                args.backends = value()?
+                    .split(',')
+                    .map(|b| b.trim().parse().map_err(|e| format!("--backends {b:?}: {e}")))
+                    .collect::<Result<_, _>>()?;
+            }
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -51,12 +72,27 @@ fn main() -> ExitCode {
         }
     };
     init_logging();
+    if args.command == "proxy" {
+        return run_proxy(&args);
+    }
     let Some(path) = args.config.clone() else {
         eprintln!("error: --config is required\n{USAGE}");
         return ExitCode::from(2);
     };
     let config = match AppConfig::load(&path) {
-        Ok(config) => config,
+        Ok(mut config) => {
+            if let Some(id) = &args.replica_id {
+                config.controller.replica_id = Some(id.clone());
+            }
+            if let Some(listen) = args.listen {
+                config.controller.listen = listen;
+            }
+            if let Err(err) = config.validate() {
+                eprintln!("{err}");
+                return ExitCode::from(2);
+            }
+            config
+        }
         Err(err) => {
             eprintln!("{err}");
             return ExitCode::from(2);
@@ -75,7 +111,20 @@ fn main() -> ExitCode {
             report_missing_secrets(&config)
         }
         "prepare-source" => runtime.block_on(run_prepare_source(&args, &config)),
-        "run" => runtime.block_on(run(config)),
+        "migrate" => runtime.block_on(async {
+            match connect_store(&config).await {
+                Ok(store) => {
+                    println!("orchestration store migrated ({})", config.store.describe());
+                    store.close().await;
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }),
+        "run" => runtime.block_on(run(config, args.adopt_config)),
         other => {
             eprintln!("error: unknown command {other:?}\n{USAGE}");
             ExitCode::from(2)
@@ -144,7 +193,63 @@ async fn connect_store(config: &AppConfig) -> Result<PgStore, String> {
     }
 }
 
-async fn run(config: AppConfig) -> ExitCode {
+fn run_proxy(args: &Args) -> ExitCode {
+    let (Some(listen), false) = (args.listen, args.backends.is_empty()) else {
+        eprintln!("error: proxy needs --listen and --backends\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else {
+        eprintln!("error: cannot start Tokio runtime");
+        return ExitCode::from(2);
+    };
+    runtime.block_on(async {
+        let listener = match tokio::net::TcpListener::bind(listen).await {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("error: cannot listen on {listen}: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        info!(%listen, backends = ?args.backends, "proxy listening");
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            termination_signal().await;
+            stop.cancel();
+        });
+        match ro_controller::proxy::serve(listener, args.backends.clone(), cancel).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                error!(error = %err, "proxy stopped");
+                ExitCode::from(1)
+            }
+        }
+    })
+}
+
+/// Adopts (or checks) the shared configuration, retrying until the startup
+/// deadline while the store is unreachable.
+async fn adopt<S: ro_store::Catalog, W: ro_protocol::WorkerApi>(
+    controller: &Controller<S, W>,
+    replace: bool,
+    startup_timeout: Duration,
+) -> Result<ConfigOutcome, StoreError> {
+    let deadline = tokio::time::Instant::now() + startup_timeout;
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match controller.adopt_config(replace).await {
+            Err(StoreError::Unavailable(reason)) if tokio::time::Instant::now() < deadline => {
+                let delay = controller.settings.backoff(attempt);
+                warn!(%reason, "configuration not adopted yet; retrying");
+                tokio::time::sleep(delay).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+async fn run(config: AppConfig, adopt_config: bool) -> ExitCode {
     let missing = report_missing_secrets(&config);
     if missing != ExitCode::SUCCESS {
         return missing;
@@ -190,6 +295,19 @@ async fn run(config: AppConfig) -> ExitCode {
         )
         .with_placement(PlacementConfig::from_config(&config)),
     );
+    let startup = Duration::from_millis(config.controller.startup_timeout_ms);
+    match adopt(&controller, adopt_config, startup).await {
+        Ok(ConfigOutcome::Mismatch { .. }) => {
+            warn!("running without mutation authority until the configuration matches");
+        }
+        Ok(_) => {}
+        Err(err) => {
+            error!(error = %err, "configuration could not be checked");
+            return ExitCode::from(2);
+        }
+    }
+    info!(replica_id = %controller.replica_id, incarnation = %controller.incarnation,
+        config_revision = %controller.placement.budgets.revision, "controller replica identity");
     let plane = match ControlPlane::start(
         controller,
         PlaneOptions { listen: Some(config.controller.listen), reconcile: true },

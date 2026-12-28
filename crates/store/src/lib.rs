@@ -5,14 +5,16 @@ pub use ro_common::PipelineDefinition;
 use ro_common::PipelineId;
 use serde::{Deserialize, Serialize};
 
+mod coordination;
 mod handover;
 #[cfg(feature = "mem")]
 pub mod mem;
 mod pg;
 
+pub use coordination::*;
 pub use handover::*;
 
-pub use pg::{PgStore, StoreSettings};
+pub use pg::{PgStore, StoreSettings, transaction_retries};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -177,6 +179,10 @@ pub struct WorkerRecord {
     pub maintenance: bool,
     pub maintenance_since: Option<DateTime<Utc>>,
     pub maintenance_reason: Option<String>,
+    /// Sticky: another incarnation answered for this worker. No commands,
+    /// placement or admission until an explicit recovery clears it.
+    pub blocked_incarnation: Option<String>,
+    pub blocked_at: Option<DateTime<Utc>>,
 }
 
 /// Budgets as configured, synchronized into the store at controller startup.
@@ -199,6 +205,8 @@ pub struct Placement {
     /// The worker's freshly reported limit; the configured one is in the store.
     pub reported_limit: u32,
     pub decision: serde_json::Value,
+    /// Configuration revision the decision was computed with.
+    pub config_revision: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -259,6 +267,7 @@ pub struct Admission {
     pub incarnation: String,
     pub generation: u64,
     pub reported_limit: u32,
+    pub config_revision: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,6 +415,12 @@ pub enum StoreError {
     HandoverNotFound(String),
     #[error("handover rejected: {0}")]
     HandoverRejected(HandoverRejection),
+    #[error("intent rejected: expected generation {expected}, current generation is {current}")]
+    StaleIntent { expected: u64, current: u64 },
+    #[error("the idempotency key was already used with a different request")]
+    IdempotencyConflict,
+    #[error("command conflict: {0}")]
+    CommandConflict(String),
     #[error("orchestration store unavailable: {0}")]
     Unavailable(String),
     #[error("orchestration store error: {0}")]
@@ -601,4 +616,132 @@ pub trait Catalog: Clone + Send + Sync + fmt::Debug + 'static {
     ) -> impl Future<Output = Result<(WorkerRecord, bool), StoreError>> + Send;
 
     fn ping(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    // ---- Milestone 6: coordination between controller replicas ----
+
+    /// Applies one management mutation bound to an idempotency key, in one
+    /// transaction with the key's record. A repeated key with the same
+    /// fingerprint returns the stored response; another fingerprint is
+    /// `IdempotencyConflict`. Rejections store nothing.
+    fn mutate(
+        &self,
+        key: &RequestKey,
+        mutation: Mutation,
+        respond: impl Fn(&Applied) -> (u16, serde_json::Value) + Send + Sync,
+    ) -> impl Future<Output = Result<Keyed, StoreError>> + Send;
+
+    /// Unkeyed form of [`Catalog::mutate`].
+    fn apply(&self, mutation: Mutation)
+    -> impl Future<Output = Result<Applied, StoreError>> + Send;
+
+    /// The stored response for this key, if a mutation with it committed.
+    /// Another fingerprint is `IdempotencyConflict`.
+    fn stored_response(
+        &self,
+        key: &RequestKey,
+    ) -> impl Future<Output = Result<Option<StoredResponse>, StoreError>> + Send;
+
+    /// Replaces the summary stored at commit with the full response sent.
+    /// Nothing happens for a key without a committed mutation.
+    fn record_response(
+        &self,
+        key: &RequestKey,
+        status: u16,
+        body: &serde_json::Value,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Inserts the logical command or returns the existing one. A different
+    /// payload for an existing one with a payload is `CommandConflict`.
+    fn prepare_command(
+        &self,
+        command: &NewCommand,
+    ) -> impl Future<Output = Result<CommandRecord, StoreError>> + Send;
+
+    /// Revalidates authority and claims one attempt (see [`Claim`]).
+    fn claim_command(
+        &self,
+        claim: &Claim,
+    ) -> impl Future<Output = Result<ClaimOutcome, StoreError>> + Send;
+
+    /// Records an attempt's result. Applies only to the latest attempt
+    /// while it is still claimed; an older one is kept as an event only.
+    fn finish_attempt(
+        &self,
+        result: &AttemptResult,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Marks awaiting commands whose effect was observed as resolved.
+    fn resolve_commands(
+        &self,
+        command_ids: &[String],
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Marks commands that no longer match current authority as superseded.
+    fn supersede_stale_commands(&self) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Newest first.
+    fn commands(
+        &self,
+        pipeline: Option<&PipelineId>,
+        pending_only: bool,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<CommandRecord>, StoreError>> + Send;
+
+    fn command_events(
+        &self,
+        command_id: &str,
+    ) -> impl Future<Output = Result<Vec<CommandEvent>, StoreError>> + Send;
+
+    fn outbox_stats(&self) -> impl Future<Output = Result<OutboxStats, StoreError>> + Send;
+
+    /// Expires this controller's claims at once (graceful shutdown). The
+    /// commands stay possibly escaped.
+    fn release_claims(
+        &self,
+        controller: &str,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Stores the snapshot if it is from the authorized, unblocked
+    /// incarnation and newer than the stored one.
+    fn publish_observation(
+        &self,
+        report: &ObservationReport,
+    ) -> impl Future<Output = Result<ObservationOutcome, StoreError>> + Send;
+
+    fn observations(
+        &self,
+    ) -> impl Future<Output = Result<Vec<SharedObservation>, StoreError>> + Send;
+
+    /// Sets the sticky recovery blocker, once, if `incarnation` is not the
+    /// authorized one. Returns whether the worker is now blocked.
+    fn block_worker(
+        &self,
+        worker_id: &str,
+        incarnation: &str,
+        controller: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    fn register_controller(
+        &self,
+        boot: &ControllerBoot,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn heartbeat_controller(
+        &self,
+        incarnation: &str,
+        stopped: bool,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Most recently seen first.
+    fn controllers(
+        &self,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<ControllerRecord>, StoreError>> + Send;
+
+    /// Compares with the adopted configuration; stores it (and its budgets)
+    /// if none is adopted yet or `replace` is set.
+    fn adopt_config(
+        &self,
+        adoption: &ConfigAdoption,
+    ) -> impl Future<Output = Result<ConfigOutcome, StoreError>> + Send;
 }

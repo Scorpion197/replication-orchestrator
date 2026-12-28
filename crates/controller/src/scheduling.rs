@@ -502,8 +502,8 @@ pub fn rejection_wait(scope: &'static str, r: &AllocationRejection, generation: 
     wait
 }
 
-/// Runs scheduling passes until cancelled. Budgets are synchronized first;
-/// nothing is placed until that succeeded.
+/// Runs scheduling passes until cancelled. The configuration is adopted or
+/// checked first; nothing is placed until that succeeded and matched.
 pub async fn run<S: Catalog, W: WorkerApi>(
     controller: std::sync::Arc<Controller<S, W>>,
     cancel: CancellationToken,
@@ -511,8 +511,8 @@ pub async fn run<S: Catalog, W: WorkerApi>(
     let settings = controller.placement.scheduler.clone();
     let mut intents = controller.intents.subscribe();
     let mut cursor = 0usize;
-    let mut synced = false;
     let mut failures: u32 = 0;
+    let mut adopted = false;
     info!(
         interval_ms = settings.interval_ms,
         scan_limit = settings.scan_limit,
@@ -526,10 +526,12 @@ pub async fn run<S: Catalog, W: WorkerApi>(
         }
         intents.borrow_and_update();
         let result = async {
-            if !synced {
-                controller.store.sync_budgets(&controller.placement.budgets).await?;
-                info!(revision = %controller.placement.budgets.revision, "budgets synchronized");
-                synced = true;
+            if !adopted {
+                controller.adopt_config(false).await?;
+                adopted = true;
+            }
+            if controller.config_blocked() {
+                return Ok(0);
             }
             pass(&controller, &mut cursor).await
         }
@@ -646,6 +648,7 @@ pub async fn pass<S: Catalog, W: WorkerApi>(
             incarnation: info.incarnation.clone(),
             reported_limit: u32::try_from(info.max_active_executions).unwrap_or(u32::MAX),
             decision,
+            config_revision: c.placement.budgets.revision.clone(),
         };
         match c.store.place(&placement).await? {
             PlaceOutcome::Placed(_) => {
