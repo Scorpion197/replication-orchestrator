@@ -156,14 +156,14 @@ for e in h.get("events") or []: print("  %s %-18s %s" % (e["at"][:19], e["phase"
   cancel) call POST "/v1/handovers/$name/cancel" ;;
   evidence)
     old=${3:?old incarnation}
-    echo "Confirm each item for incarnation $old (see docs/manual-testing-m5.md):"
+    echo "Confirm each item for incarnation $old (see docs/manual-testing.md#crash-recovery):"
     for q in "the old worker process is terminated" "nothing can restart it" \
              "no active slot for the pipeline (scripts/slots.sh)" \
              "no ClickHouse query on its database (scripts/slots.sh)" \
              "no ETL state-store session of the old process"; do
       read -r -p "  $q? [y/N] " a; [ "$a" = "y" ] || { echo "not confirmed; nothing sent"; exit 1; }
     done
-    body="{\"expected_origin_incarnation\":\"$old\",\"process_identity\":\"worker process of $old\",\"process_terminated\":true,\"restart_prevented\":true,\"procedure\":\"docs/manual-testing-m5.md#test-5-crash-recovery-with-evidence\",\"checks\":{\"source_sessions\":{\"verified\":true,\"detail\":\"slots.sh: no active slot\"},\"destination_writes\":{\"verified\":true,\"detail\":\"slots.sh: no ClickHouse query\"},\"state_store_writes\":{\"verified\":true,\"detail\":\"process terminated\"}},\"operator\":\"${USER:-operator}\",\"reason\":\"operator-verified crash recovery\"}"
+    body="{\"expected_origin_incarnation\":\"$old\",\"process_identity\":\"worker process of $old\",\"process_terminated\":true,\"restart_prevented\":true,\"procedure\":\"docs/manual-testing.md#crash-recovery\",\"checks\":{\"source_sessions\":{\"verified\":true,\"detail\":\"slots.sh: no active slot\"},\"destination_writes\":{\"verified\":true,\"detail\":\"slots.sh: no ClickHouse query\"},\"state_store_writes\":{\"verified\":true,\"detail\":\"process terminated\"}},\"operator\":\"${USER:-operator}\",\"reason\":\"operator-verified crash recovery\"}"
     call POST "/v1/handovers/$name/recovery-evidence" "$body" ;;
   history) call GET "/v1/pipelines/$name/assignments" ;;
   drain) call POST "/v1/workers/$name/drain" "{\"reason\":\"${3:-operator drain}\"}" ;;

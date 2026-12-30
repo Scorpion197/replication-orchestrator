@@ -1,7 +1,7 @@
 # Architecture (Milestones 1-7)
 
 This document describes what is implemented now. It starts with the newest
-layer (M6 replicas), then M5 handover, M4 placement, M3 distributed execution
+layer (M7 observability), then M6 replicas, M5 handover, M4 placement, M3 distributed execution
 and the M2 control plane; the rest describes the M1 worker runtime, which is
 unchanged apart from the small additions listed under "Runtime boundary".
 
@@ -115,7 +115,7 @@ Diagnostic only. No component reads a metric, a log or an alert to make a decisi
   cleanup, the run's effects report and the runtime's quiescence probe.
 - **Evidence.** A `Retired` tombstone becomes the evidence for planned moves.
   For recovery the operator posts structured evidence.
-- **Cutover.** One store transaction (see [decisions.md](decisions.md#decisions-m5)).
+- **Cutover.** One store transaction.
   After it, ordinary reconciliation starts the new assignment on the target.
 - **Completion.** Running intent: the target reports `running` for the
   current generation. Stopped intent: converged with nothing reserved.
@@ -206,7 +206,7 @@ Setup:
 ```
 
 - **Separate processes.** The controller never runs ETL, and it has no source or destination credentials.
-- **Protocol.** `replication.worker.v1` (see [protocol.md](protocol.md)): `DescribeWorker`, `ListExecutions` and `ApplyIntent`.
+- **Protocol.** `replication.worker.v1` (`proto/worker/v1/worker.proto`): `DescribeWorker`, `ListExecutions` and `ApplyIntent`.
 - **Polling.** Each worker has one poller that sends describe, then inventory, every `poll_interval_ms`.
   - The first contact with an empty worker authorizes its incarnation.
   - Any other incarnation is `RecoveryRequired`.

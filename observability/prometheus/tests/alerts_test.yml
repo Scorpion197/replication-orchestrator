@@ -32,7 +32,7 @@ tests:
             exp_annotations:
               summary: "Telemetry missing: collector c:9470 catalog"
               action: Treat affected health as unknown. Check /readyz and the API directly. Change nothing because of it.
-              runbook: docs/runbooks/telemetry-outage.md
+              runbook: docs/manual-testing.md#alerts
 
   # Fresh pending work older than 60 s fires; an empty queue (0) does not.
   - interval: 15s
@@ -51,7 +51,7 @@ tests:
             exp_annotations:
               summary: Oldest pending work is 3m 10s old
               action: Inspect /v1/outbox, /v1/scheduling/queue and blockers. Do not release reservations.
-              runbook: docs/runbooks/queue-capacity-saturation.md
+              runbook: docs/manual-testing.md#alerts
 
   # No controller scraped at all is a degraded and unavailable control plane,
   # not an absent alert.
@@ -69,7 +69,7 @@ tests:
             exp_annotations:
               summary: No ready controller replica is scraped
               action: Check the proxy, the store and each replica's /readyz. Replication does not depend on controllers; verify it separately.
-              runbook: docs/runbooks/management-db-outage.md
+              runbook: docs/manual-testing.md#alerts
 
   # T10: a counter reset (worker restart) still counts as an increase.
   - interval: 15s
@@ -86,4 +86,4 @@ tests:
             exp_annotations:
               summary: "Replication errors on w:9461"
               action: Inspect the pipeline's failure, ETL table state and the destination. Retry only through the API.
-              runbook: docs/runbooks/destination-source-outage.md
+              runbook: docs/manual-testing.md#alerts

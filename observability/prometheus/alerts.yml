@@ -14,7 +14,7 @@ groups:
         annotations:
           summary: "{{ $value }} of 3 controller replicas ready"
           action: Check the replica processes and their store path. Do not restart workers.
-          runbook: docs/runbooks/management-db-outage.md
+          runbook: docs/manual-testing.md#alerts
 
       - alert: ManagementUnavailable
         expr: (count(ro_controller_ready == 1) or vector(0)) == 0
@@ -23,7 +23,7 @@ groups:
         annotations:
           summary: No ready controller replica is scraped
           action: Check the proxy, the store and each replica's /readyz. Replication does not depend on controllers; verify it separately.
-          runbook: docs/runbooks/management-db-outage.md
+          runbook: docs/manual-testing.md#alerts
 
       - alert: ReconciliationStalled
         # Eligible durable work older than 60 s. Handovers are separate (HandoverBlocked).
@@ -33,7 +33,7 @@ groups:
         annotations:
           summary: Oldest pending work is {{ $value | humanizeDuration }} old
           action: Inspect /v1/outbox, /v1/scheduling/queue and blockers. Do not release reservations.
-          runbook: docs/runbooks/queue-capacity-saturation.md
+          runbook: docs/manual-testing.md#alerts
 
       - alert: WorkerObservationStale
         expr: ro_catalog_worker_observations{freshness=~"stale|missing|blocked"} > 0
@@ -42,7 +42,7 @@ groups:
         annotations:
           summary: "{{ $value }} worker(s) with a {{ $labels.freshness }} observation"
           action: Status is unknown, not dead. Keep reservations. No start elsewhere without an M5 handover.
-          runbook: docs/runbooks/worker-unknown.md
+          runbook: docs/manual-testing.md#alerts
 
       - alert: HandoverBlocked
         expr: sum(ro_catalog_handover_workflows{blocker!="none"}) > 0 or max(ro_catalog_oldest_handover_seconds) > 600
@@ -51,7 +51,7 @@ groups:
         annotations:
           summary: A handover is blocked or has stayed in one phase over 10 minutes
           action: Read GET /v1/handovers/{id}; supply the missing M5 evidence or leave it blocked.
-          runbook: docs/runbooks/handover-blocked.md
+          runbook: docs/manual-testing.md#alerts
 
       - alert: WorkerCapacityPressure
         expr: |
@@ -62,7 +62,7 @@ groups:
         annotations:
           summary: "Worker {{ $labels.worker }} at {{ $value | humanizePercentage }} of its execution limit"
           action: Review placement and add compatible capacity. Never release an uncertain reservation.
-          runbook: docs/runbooks/queue-capacity-saturation.md
+          runbook: docs/manual-testing.md#alerts
 
       - alert: SourceQuotaPressure
         expr: ro_catalog_source_reserved_units / (ro_catalog_source_quota_units > 0) >= 0.9
@@ -71,7 +71,7 @@ groups:
         annotations:
           summary: "Source {{ $labels.source }} at {{ $value | humanizePercentage }} of its slot budget"
           action: Review requested pipelines and the managed slot workload.
-          runbook: docs/runbooks/queue-capacity-saturation.md
+          runbook: docs/manual-testing.md#alerts
 
       - alert: WalDistanceIncreasing
         # 1 GiB, half of the local max_slot_wal_keep_size, or growing for 10 minutes.
@@ -81,7 +81,7 @@ groups:
         annotations:
           summary: "Source {{ $labels.source }} retains {{ $value | humanize1024 }}B behind a managed slot"
           action: Inspect lag, ETL errors and disk. Reduce the test write rate. Keep slots and checkpoints.
-          runbook: docs/runbooks/source-wal-growth.md
+          runbook: docs/manual-testing.md#alerts
 
       - alert: SourceDiskCritical
         # Needs a host or storage collector exporting ro_source_disk_available_bytes.
@@ -92,7 +92,7 @@ groups:
         annotations:
           summary: "Source {{ $labels.source }} disk headroom below 5 GB"
           action: Stop load injection. Keep slots and checkpoints. Investigate.
-          runbook: docs/runbooks/source-wal-growth.md
+          runbook: docs/manual-testing.md#alerts
 
       - alert: ReplicationErrors
         expr: sum by (instance) (increase(ro_worker_replication_errors_total[5m])) > 0 or sum by (instance) (increase(etl_worker_errors_total[10m])) > 3
@@ -101,7 +101,7 @@ groups:
         annotations:
           summary: "Replication errors on {{ $labels.instance }}"
           action: Inspect the pipeline's failure, ETL table state and the destination. Retry only through the API.
-          runbook: docs/runbooks/destination-source-outage.md
+          runbook: docs/manual-testing.md#alerts
 
       - alert: TelemetryMissing
         expr: up == 0 or ro_collector_up == 0 or absent(up{job="collector"})
@@ -110,4 +110,4 @@ groups:
         annotations:
           summary: "Telemetry missing: {{ $labels.job }} {{ $labels.instance }} {{ $labels.group }}"
           action: Treat affected health as unknown. Check /readyz and the API directly. Change nothing because of it.
-          runbook: docs/runbooks/telemetry-outage.md
+          runbook: docs/manual-testing.md#alerts

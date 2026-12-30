@@ -100,7 +100,7 @@ pub struct EvidenceBody {
     pub process_terminated: bool,
     /// Nothing (supervisor, restart policy) can bring that process back.
     pub restart_prevented: bool,
-    /// The documented procedure followed, e.g. docs/manual-testing-m5.md#crash-recovery.
+    /// The documented procedure followed, e.g. docs/manual-testing.md#crash-recovery.
     pub procedure: String,
     pub checks: EvidenceChecks,
     pub operator: String,

@@ -1,164 +1,145 @@
 # Manual testing
 
-You need **two terminal windows**, both opened in the project folder.
+Short checks of the main behaviours. Run every command from the repository root.
 
-- **Terminal A** runs the worker. You type commands into it.
-- **Terminal B** is for checking data.
+## Setup
 
-The key command is `./scripts/counts.sh`. It shows, for each table, how many
-rows are in PostgreSQL (the source) and how many are in ClickHouse (the
-copy). `in sync` means replication is working.
-
----
-
-## Step 0: Setup (once)
-
-Terminal B:
+- Wipe and start the stack: `./scripts/setup.sh`.
+- Open one terminal for each process:
+  - `./scripts/agent.sh a`, `./scripts/agent.sh b`, `./scripts/agent.sh c` (workers)
+  - `./scripts/controllers.sh` (3 replicas on 8081-8083, proxy on 8080; prints the pids)
+- Check:
 
 ```sh
-./scripts/setup.sh
+./scripts/cp.sh controllers     # three replicas, recent heartbeats
+./scripts/cp.sh workers         # three workers, reachable
 ```
 
-You should see `Setup done.`
+- Logs: `/tmp/ro-worker-{a,b,c}.log`, `/tmp/ro-controller-{a,b,c}.log`, `/tmp/ro-proxy.log`.
 
-## Test 1: Copy existing data
-
-Terminal A:
+## Replication
 
 ```sh
-./scripts/worker.sh
-```
-
-Then type in Terminal A:
-
-```
-start orders
-start customers
-start events
-```
-
-Wait about 10 seconds, then in Terminal B:
-
-```sh
-./scripts/counts.sh
-```
-
-All three lines say `in sync` (50, 30 and 40 rows).
-
-## Test 2: New rows are copied
-
-Terminal B:
-
-```sh
+./scripts/cp.sh create orders; ./scripts/cp.sh start orders
+./scripts/cp.sh status orders
 ./scripts/add-rows.sh
-./scripts/counts.sh
+./scripts/counts.sh cp
 ```
 
-Counts went up by 5, and all three lines are `in sync`.
-(If not, wait a few seconds and run `counts.sh` again.)
+- orders is placed on a worker and reaches `condition=converged`.
+- Counts show `in sync`, including the added rows.
+- `./scripts/cp.sh stop orders`, then `add-rows.sh`: orders is `NOT in sync`. Start it again: it catches up without a new copy.
 
-## Test 3: Stop one pipeline, the others keep working
-
-Terminal A:
-
-```
-stop customers
-```
-
-Terminal B:
+## Idempotent requests
 
 ```sh
-./scripts/add-rows.sh
-./scripts/counts.sh
+for p in 8081 8082 8083; do
+  KEY=demo-1 BASE=http://127.0.0.1:$p ./scripts/cp.sh stop orders &
+done; wait
 ```
 
-- `orders` and `events` are `in sync`.
-- `customers` is `NOT in sync` because it is stopped.
+- All three answer with the same body. Two print `replayed`. The generation goes up once.
 
-## Test 4: Restart it, it catches up
-
-Terminal A:
-
-```
-start customers
-```
-
-Terminal B, after a few seconds:
+## Controller crash
 
 ```sh
-./scripts/counts.sh
+kill -KILL <controller-a pid>
+./scripts/cp.sh start orders
+./scripts/counts.sh cp
 ```
 
-All three lines are `in sync` again. The missed rows were delivered.
+- The proxy drops controller-a within about 1 s. Another replica accepts the request.
+- Replication never stops. Restart it with `./scripts/controllers.sh one a`: new incarnation, workers unchanged.
 
-## Test 5: Clean shutdown
-
-Terminal A:
-
-```
-shutdown
-```
-
-It prints `shutdown report: clean=true` and exits.
-
-## Test 6: Crash and recover
-
-Terminal A, start the worker with all pipelines running:
+## Management partition
 
 ```sh
-./scripts/worker.sh --start all
+./scripts/partition.sh off
+./scripts/cp.sh workers
+./scripts/add-rows.sh; ./scripts/counts.sh cp
+./scripts/partition.sh on
 ```
 
-Terminal B, add rows and immediately crash the worker:
+- worker-a becomes `unreachable`. Its pipelines show `observed=unknown` and stay on worker-a.
+- Rows keep arriving: replication does not need the controllers.
+
+## Planned handover
 
 ```sh
-./scripts/add-rows.sh
-pkill -9 -f "ro-worker run"
-./scripts/add-rows.sh
-./scripts/counts.sh
+./scripts/cp.sh handover orders worker-b
+./scripts/cp.sh handovers all
+./scripts/slots.sh orders
 ```
 
-Terminal A shows the worker died. The counts are `NOT in sync`.
+- Phases end with `cutover_committed`, then `completed`.
+- orders runs on worker-b with the same apply slot. Counts stay in sync.
 
-Terminal A, start it again:
+## Crash recovery
+
+- Run orders on worker-a and note its incarnation (`./scripts/cp.sh workers`).
+- Kill it: `pkill -9 -f worker-a.toml`. Do not restart it yet.
 
 ```sh
-./scripts/worker.sh --start all
+./scripts/cp.sh handover orders worker-b recovery
+./scripts/slots.sh orders        # must show active=f and no ClickHouse queries
+./scripts/cp.sh evidence <handover-id> <old-incarnation>
 ```
 
-Terminal B, after a few seconds:
+- The handover waits in `awaiting_evidence` until you confirm every item.
+- After confirmation it completes on worker-b with the same slot.
+- Restart worker-a (`./scripts/agent.sh a`). It shows `recovery_required` until `./scripts/cp.sh recover worker-a <old> <new> "<reason>"`.
+
+## Fault seams
 
 ```sh
-./scripts/counts.sh
+RO_FAULT=after_claim=abort ./scripts/controllers.sh one a
 ```
 
-All three lines are `in sync`. Nothing was lost.
+- Test-only. The replica aborts right after claiming a command. Another replica resends the same command after `claim_ttl_ms`.
+- Other seams: `before_send`, `after_send`, and `pause:<ms>` instead of `abort`.
 
-Type `shutdown` in Terminal A when done.
-
----
-
-## Useful worker commands (Terminal A)
-
-| Command | What it does |
-|---|---|
-| `list` | Shows every pipeline and its state |
-| `start <name>` | Starts a pipeline |
-| `stop <name>` | Stops a pipeline |
-| `shutdown` | Stops everything and exits |
-| `help` | Shows all commands |
-
-Pipeline names: `orders`, `customers`, `events`.
-
-## Start over from scratch
+## Observability
 
 ```sh
-./scripts/setup.sh
+./scripts/observability.sh roles
+./scripts/observability.sh collector   # separate terminal, :9470
+./scripts/observability.sh up          # Prometheus :9090, Grafana :3000 (admin / grafana-dev-password)
+./scripts/observability.sh check       # alert rules and their tests
+curl -s localhost:9470/metrics | grep ro_collector_up
 ```
 
-This deletes all data and restarts the databases.
+- Pause the orchestration database: `docker compose pause orchestration-db`.
+- `ro_collector_up{group="catalog"}` becomes 0 and catalog values disappear. They never drop to zero.
+- `./scripts/unpause.sh orchestration-db`: values come back.
 
-## If something looks wrong
+## Chaos and benchmarks
 
-- Wait a few seconds and run `./scripts/counts.sh` again.
-- Check the worker log: `tail -50 /tmp/ro-worker.log`
+```sh
+./scripts/chaos.sh --only F21,F27      # no flag runs F01-F30
+./scripts/bench.sh --only B01          # RO_REPS sets repetitions
+cargo run -p ro-harness -- seeded --seeds 1-10
+```
+
+- Each scenario prints PASS, FAIL, INCONCLUSIVE or UNSUPPORTED.
+- Evidence records go to `target/evidence/<run>/`.
+- These suites pause containers and kill processes. Run one at a time.
+
+## Alerts
+
+What to check first. Never drop a slot, reset a checkpoint or edit the catalog to clear an alert.
+
+| Alert | First checks |
+| --- | --- |
+| ControllerDegraded, ManagementUnavailable | `/readyz` on each replica; orchestration database health. Resend lost mutations with the same `Idempotency-Key`. |
+| ReconciliationStalled, WorkerCapacityPressure, SourceQuotaPressure | `cp.sh queue`, `cp.sh budgets`, `cp.sh workers`, `cp.sh outbox`. |
+| WorkerObservationStale | Network path and worker process. Move pipelines only with a handover. |
+| HandoverBlocked | `cp.sh handover-status <id>`. Supply evidence or cancel. Blocked is a safe state. |
+| WalDistanceIncreasing, SourceDiskCritical | `scripts/slots.sh <name>`: inactive slots, destination errors, disk headroom. |
+| ReplicationErrors | Source, destination and state store health; `cp.sh status <name>`. |
+| TelemetryMissing | Treat health as unknown. Check the API directly; restart the collector or Prometheus. |
+
+## Reset
+
+```sh
+./scripts/reset.sh    # wipes data, slots and ETL state
+```

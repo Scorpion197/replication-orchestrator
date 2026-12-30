@@ -82,7 +82,7 @@ fn evidence(incarnation: &str, destination_verified: bool) -> Value {
         "process_identity": "e2e worker process (SIGKILL)",
         "process_terminated": true,
         "restart_prevented": true,
-        "procedure": "docs/manual-testing-m5.md#crash-recovery",
+        "procedure": "docs/manual-testing.md#crash-recovery",
         "checks": {
             "source_sessions": { "verified": true, "detail": "no active slot for the pipeline" },
             "destination_writes": {

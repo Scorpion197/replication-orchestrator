@@ -1,6 +1,6 @@
 # M7 fault matrix (F01-F30) for `ro-harness run chaos/scenarios.toml`.
 # Each scenario lists the tests that exercise it; all must pass. Restore
-# steps always run. See docs/failure-matrix.md for results.
+# steps always run.
 
 [[scenario]]
 id = "F01"

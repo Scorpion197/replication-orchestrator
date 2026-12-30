@@ -4,7 +4,7 @@
 // data never does. Every request carries `protocol_version`; a worker rejects
 // any version it does not speak with FAILED_PRECONDITION. Domain outcomes are
 // returned in the response; gRPC status codes are reserved for transport,
-// protocol and malformed-request errors (see docs/protocol.md).
+// protocol and malformed-request errors.
 syntax = "proto3";
 
 package replication.worker.v1;

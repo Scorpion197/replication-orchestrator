@@ -4,7 +4,7 @@
 #   controllers.sh                 start all, Ctrl-C stops all
 #   controllers.sh one <a|b|c> [args]  start one replica in the foreground
 #                                  (args go to `ro-controller run`, e.g. --adopt-config)
-# RO_FAULT=... applies to the replicas started here (see docs/manual-testing-m6.md).
+# RO_FAULT=... applies to the replicas started here (see docs/manual-testing.md#fault-seams).
 # Logs: /tmp/ro-controller-<a|b|c>.log and /tmp/ro-proxy.log.
 set -euo pipefail
 cd "$(dirname "$0")/.."

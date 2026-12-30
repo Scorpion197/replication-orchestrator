@@ -4,7 +4,7 @@
 //! `target/evidence/adhoc`) and prints a one-line summary.
 //!
 //! Defaults are short so the suite fits a laptop; raise them with the
-//! `RO_B*` variables documented in docs/benchmark-report.md. Results are
+//! `RO_B*` variables read at the top of each test. Results are
 //! evidence about this local configuration only.
 //!
 //! Run: docker compose up -d --wait

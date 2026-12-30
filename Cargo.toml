@@ -19,7 +19,7 @@ ro-store = { path = "crates/store" }
 ro-worker = { path = "crates/worker" }
 ro-telemetry = { path = "crates/telemetry" }
 
-# Supabase ETL pinned to an exact, tested revision (see docs/decisions.md).
+# Supabase ETL pinned to an exact, tested revision.
 etl = { git = "https://github.com/supabase/etl", rev = "35c8881d8affd0d3263488e6863d45bd00ee641c", default-features = false, features = ["tls-rustls-ring"] }
 etl-config = { git = "https://github.com/supabase/etl", rev = "35c8881d8affd0d3263488e6863d45bd00ee641c", default-features = false }
 etl-destinations = { git = "https://github.com/supabase/etl", rev = "35c8881d8affd0d3263488e6863d45bd00ee641c", default-features = false, features = ["clickhouse", "tls-rustls-ring"] }

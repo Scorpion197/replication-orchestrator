@@ -103,7 +103,7 @@ fn evidence(incarnation: &str) -> EvidenceBody {
         process_identity: "pid 4242".into(),
         process_terminated: true,
         restart_prevented: true,
-        procedure: "docs/manual-testing-m5.md#crash-recovery".into(),
+        procedure: "docs/manual-testing.md#crash-recovery".into(),
         checks: EvidenceChecks {
             source_sessions: ok("no active slot for the pipeline"),
             destination_writes: ok("no running query on the destination database"),
