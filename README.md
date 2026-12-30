@@ -1,4 +1,4 @@
-# replication-orchestrator
+# Replication-orchestrator
 
 A fault-tolerant control plane for PostgreSQL to ClickHouse replication pipelines, built in Rust on [Supabase ETL](https://github.com/supabase/etl). An independent project, not Supabase's managed control plane.
 
