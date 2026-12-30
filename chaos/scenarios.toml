@@ -1,0 +1,395 @@
+# M7 fault matrix (F01-F30) for `ro-harness run chaos/scenarios.toml`.
+# Each scenario lists the tests that exercise it; all must pass. Restore
+# steps always run. See docs/failure-matrix.md for results.
+
+[[scenario]]
+id = "F01"
+title = "Controller dies after intent commit, before reconciliation"
+classification = "convergence"
+result_kind = "synthetic_catalog"
+topology = "3 replicas + in-process"
+fault = "crash after commit"
+expected = "a surviving or restarted controller finds the committed intent; a duplicate request is one mutation"
+tests = [
+  { package = "ro-controller", target = "distributed", name = "c05_intent_committed_before_a_crash_is_dispatched_after_restart", ignored = false },
+  { package = "ro-controller", target = "api_pg", name = "db08_committed_intent_is_discovered_without_notification", ignored = true },
+  { package = "ro-controller", target = "api_pg", name = "m6_c01_c03_one_key_through_two_replicas_is_one_mutation", ignored = true },
+]
+
+[[scenario]]
+id = "F02"
+title = "Controller dies after durable claim, before send"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "3 replicas, 2 workers"
+fault = "RO_FAULT after_claim=abort"
+expected = "another replica reclaims the same command after expiry; one run"
+tests = [
+  { package = "ro-controller", target = "e2e_m6", name = "e04_crash_at_the_claim_seam_sends_nothing_and_is_recovered", ignored = true },
+]
+
+[[scenario]]
+id = "F03"
+title = "Dispatcher dies after possible send, before the receipt"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "3 replicas, 2 workers"
+fault = "RO_FAULT after_send=abort"
+expected = "the same immutable command is replayed; no invented non-delivery"
+tests = [
+  { package = "ro-controller", target = "e2e_m6", name = "e05_crash_after_the_worker_received_the_command_yields_one_run", ignored = true },
+  { package = "ro-controller", target = "distributed", name = "c06_dispatch_persisted_then_crash_before_or_after_delivery", ignored = false },
+]
+
+[[scenario]]
+id = "F04"
+title = "Worker processes a command but the reply is dropped"
+classification = "convergence"
+result_kind = "fake_runtime"
+topology = "2 replicas, in-process workers"
+fault = "lost reply"
+expected = "one logical admission"
+tests = [
+  { package = "ro-controller", target = "m6", name = "c19_lost_reply_after_admission_yields_one_run", ignored = false },
+  { package = "ro-worker", target = "agent", name = "w05_replayed_start_after_a_lost_reply_returns_the_same_run", ignored = false },
+]
+
+[[scenario]]
+id = "F05"
+title = "Paused dispatcher resumes after claim expiry"
+classification = "convergence"
+result_kind = "fake_runtime"
+topology = "2 replicas, in-process workers"
+fault = "held RPC past expiry"
+expected = "worker ordering rejects the obsolete command"
+tests = [
+  { package = "ro-controller", target = "m6", name = "e06_paused_dispatcher_cannot_start_after_a_newer_stop", ignored = false },
+  { package = "ro-controller", target = "m6", name = "u05_late_start_from_one_replica_after_anothers_stop_barrier", ignored = false },
+]
+
+[[scenario]]
+id = "F06"
+title = "Older worker snapshot delayed after a newer one"
+classification = "convergence"
+result_kind = "synthetic_catalog"
+topology = "PostgreSQL store"
+fault = "out-of-order observations"
+expected = "stale sequence or incarnation rejected"
+tests = [
+  { package = "ro-store", target = "pg", name = "m6_c22_c23_observations_are_ordered_and_the_recovery_blocker_is_sticky", ignored = true },
+  { package = "ro-controller", target = "distributed", name = "c09_superseded_messages_cannot_override_current_state", ignored = false },
+]
+
+[[scenario]]
+id = "F07"
+title = "Two controllers race for the last execution or source unit"
+classification = "convergence"
+result_kind = "synthetic_catalog"
+topology = "PostgreSQL store"
+fault = "concurrent transactions"
+expected = "no oversubscription"
+tests = [
+  { package = "ro-store", target = "pg", name = "m4_c01_concurrent_placements_claim_the_last_worker_units", ignored = true },
+  { package = "ro-store", target = "pg", name = "m4_c02_placements_on_different_workers_share_the_last_source_quota", ignored = true },
+  { package = "ro-store", target = "pg", name = "m5_c05_holds_compete_for_the_last_unit_and_count_as_executions", ignored = true },
+]
+
+[[scenario]]
+id = "F08"
+title = "Concurrent Start/Stop and idempotent replays via different controllers"
+classification = "convergence"
+result_kind = "synthetic_catalog"
+topology = "PostgreSQL store"
+fault = "concurrent keyed requests"
+expected = "newer intent wins; stale replay does not reapply"
+tests = [
+  { package = "ro-store", target = "pg", name = "m6_c04_distinct_conditional_intents_serialize_by_generation", ignored = true },
+  { package = "ro-store", target = "pg", name = "m6_c01_c02_concurrent_requests_with_one_key_commit_once", ignored = true },
+  { package = "ro-store", target = "pg", name = "m6_c03_c05_lost_response_and_old_retry_replay_the_historical_outcome", ignored = true },
+]
+
+[[scenario]]
+id = "F09"
+title = "All controllers stopped while workers are healthy"
+classification = "dependency_unavailable"
+result_kind = "real_etl"
+topology = "3 replicas, 2 workers"
+fault = "SIGTERM to every replica"
+expected = "replication continues; management unavailable; one restart recovers"
+tests = [
+  { package = "ro-controller", target = "e2e_m6", name = "e11_all_replicas_stop_replication_continues_one_restart_recovers", ignored = true },
+]
+
+[[scenario]]
+id = "F10"
+title = "Shared orchestration DB unavailable"
+classification = "dependency_unavailable"
+result_kind = "real_etl"
+topology = "3 replicas, 2 workers"
+fault = "store proxy disabled for every replica"
+expected = "readiness false; no unacknowledged mutation; workers independent"
+tests = [
+  { package = "ro-controller", target = "e2e_m6", name = "e07_e12_store_isolation_refuses_mutations_and_replication_continues", ignored = true },
+  { package = "ro-controller", target = "api_pg", name = "db09_unavailable_store_never_acknowledges_or_dispatches", ignored = true },
+  { package = "ro-controller", target = "e2e", name = "e08_orchestration_db_outage", ignored = true },
+]
+
+[[scenario]]
+id = "F11"
+title = "One controller loses store connectivity"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "3 replicas, 2 workers"
+fault = "store proxy disabled for one replica"
+expected = "healthy replicas progress; the isolated one commits nothing"
+tests = [
+  { package = "ro-controller", target = "e2e_m6", name = "e07_e12_store_isolation_refuses_mutations_and_replication_continues", ignored = true },
+]
+
+[[scenario]]
+id = "F12"
+title = "Asymmetric controller-to-worker partition"
+classification = "safe_blocking"
+result_kind = "fake_runtime"
+topology = "2 replicas, in-process workers; real partition in e2e"
+fault = "one replica cut off from a worker"
+expected = "ordered observations; unknown is not death"
+tests = [
+  { package = "ro-controller", target = "m6", name = "e08_replica_cut_off_from_a_worker_reports_shared_observations_and_sends_nothing", ignored = false },
+  { package = "ro-controller", target = "e2e", name = "e06_e07_partition_from_one_worker", ignored = true },
+]
+
+[[scenario]]
+id = "F13"
+title = "Worker management path partitioned, data paths intact"
+classification = "safe_blocking"
+result_kind = "real_etl"
+topology = "controller, 2 workers, toxiproxy"
+fault = "management RPC partition"
+expected = "replication continues; no start elsewhere"
+tests = [
+  { package = "ro-controller", target = "e2e_m5", name = "e07_management_partition_keeps_replicating_and_never_takes_over", ignored = true },
+]
+restore = ["scripts/unpause.sh toxiproxy"]
+
+[[scenario]]
+id = "F14"
+title = "Worker crashes while streaming"
+classification = "safe_blocking"
+result_kind = "real_etl"
+topology = "controller, 2 workers"
+fault = "SIGKILL of the worker"
+expected = "explicit recovery or blocker; no automatic relocation"
+tests = [
+  { package = "ro-controller", target = "e2e", name = "e09_e10_worker_replacement_needs_explicit_recovery", ignored = true },
+  { package = "ro-controller", target = "e2e_m5", name = "e09_e10_crash_recovery_needs_complete_evidence", ignored = true },
+  { package = "ro-controller", target = "handover", name = "m5_c13_missed_heartbeats_alone_never_move_a_pipeline", ignored = false },
+]
+
+[[scenario]]
+id = "F15"
+title = "Worker crashes during initial sync"
+classification = "safe_blocking"
+result_kind = "real_etl"
+topology = "3 replicas, 2 workers"
+fault = "SIGKILL in data_sync"
+expected = "blocked until recovery; upstream copy recovery with the same identity"
+tests = [
+  { package = "ro-controller", target = "chaos_m7", name = "f15_worker_crash_during_initial_sync", ignored = true },
+]
+
+[[scenario]]
+id = "F16"
+title = "Controller dies during origin retirement"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "3 replicas, 2 workers"
+fault = "SIGKILL in retiring_origin"
+expected = "workflow resumes with required evidence"
+tests = [
+  { package = "ro-controller", target = "e2e_m6", name = "e09_replicas_crash_during_retirement_and_after_cutover", ignored = true },
+  { package = "ro-controller", target = "handover", name = "m5_c08_controller_restart_recovers_the_same_hold", ignored = false },
+]
+
+[[scenario]]
+id = "F17"
+title = "Controller dies after verified retirement, before cutover"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "3 replicas, 2 workers"
+fault = "SIGKILL in origin_safe"
+expected = "one cutover; origin not resurrected"
+tests = [
+  { package = "ro-controller", target = "e2e_m6", name = "e09_replicas_crash_during_retirement_and_after_cutover", ignored = true },
+  { package = "ro-controller", target = "handover", name = "m5_c16_restart_after_cutover_resumes_on_the_new_assignment", ignored = false },
+]
+
+[[scenario]]
+id = "F18"
+title = "Controller dies after cutover, before target start"
+classification = "convergence"
+result_kind = "fake_runtime"
+topology = "in-process"
+fault = "restart after cutover"
+expected = "current assignment recovered; no second cutover"
+tests = [
+  { package = "ro-controller", target = "handover", name = "m5_c16_restart_after_cutover_resumes_on_the_new_assignment", ignored = false },
+  { package = "ro-store", target = "pg", name = "m6_c24_cutover_supersedes_the_old_assignments_pending_commands", ignored = true },
+]
+
+[[scenario]]
+id = "F19"
+title = "Delayed origin start or late completion after retirement"
+classification = "convergence"
+result_kind = "fake_runtime"
+topology = "in-process"
+fault = "held start released late"
+expected = "retired authority and stale results rejected"
+tests = [
+  { package = "ro-controller", target = "handover", name = "m5_c17_old_outcomes_cannot_touch_the_new_assignment", ignored = false },
+  { package = "ro-controller", target = "handover", name = "m5_w05_late_start_for_the_retired_assignment_is_rejected", ignored = false },
+  { package = "ro-worker", target = "agent", name = "m5_w05_late_starts_with_any_intent_generation_are_refused", ignored = false },
+]
+
+[[scenario]]
+id = "F20"
+title = "Cancellation or new intent during handover"
+classification = "convergence"
+result_kind = "fake_runtime"
+topology = "in-process"
+fault = "stop and cancel during the workflow"
+expected = "irreversible boundary kept; accounting correct"
+tests = [
+  { package = "ro-controller", target = "handover", name = "m5_c20_stop_during_retirement_applies_only_to_the_new_assignment", ignored = false },
+  { package = "ro-controller", target = "handover", name = "m5_c06_cancel_before_retirement_releases_the_hold_once", ignored = false },
+  { package = "ro-controller", target = "handover", name = "m5_c07_cancel_is_refused_once_retirement_may_have_escaped", ignored = false },
+]
+
+[[scenario]]
+id = "F21"
+title = "Destination path outage"
+classification = "dependency_unavailable"
+result_kind = "real_etl"
+topology = "3 replicas, 2 workers"
+fault = "docker compose pause clickhouse"
+expected = "no acknowledged progress during the outage; convergence after"
+tests = [
+  { package = "ro-controller", target = "chaos_m7", name = "f21_destination_outage", ignored = true },
+]
+restore = ["scripts/unpause.sh clickhouse"]
+
+[[scenario]]
+id = "F22"
+title = "Source connection outage"
+classification = "dependency_unavailable"
+result_kind = "real_etl"
+topology = "3 replicas, 2 workers"
+fault = "docker compose pause source-postgres"
+expected = "same slot, no recopy, convergence"
+tests = [
+  { package = "ro-controller", target = "chaos_m7", name = "f22_source_outage", ignored = true },
+]
+restore = ["scripts/unpause.sh source-postgres"]
+
+[[scenario]]
+id = "F23"
+title = "ETL state store unavailable"
+classification = "dependency_unavailable"
+result_kind = "real_etl"
+topology = "3 replicas, 2 workers"
+fault = "docker compose pause state-postgres"
+expected = "failure or recovery surfaced; no invented checkpoint or retry"
+tests = [
+  { package = "ro-controller", target = "chaos_m7", name = "f23_state_store_unavailable", ignored = true },
+]
+restore = ["scripts/unpause.sh state-postgres"]
+
+[[scenario]]
+id = "F24"
+title = "Missing or incompatible recovery prerequisite"
+classification = "safe_blocking"
+result_kind = "real_etl"
+topology = "controller, 2 workers"
+fault = "dropped apply slot on a sacrificial fixture"
+expected = "explicit blocker; no destructive slot action"
+tests = [
+  { package = "ro-controller", target = "e2e_m5", name = "e14_missing_apply_slot_blocks_resume_without_a_new_slot", ignored = true },
+  { package = "ro-controller", target = "handover", name = "m5_c11_bad_recovery_evidence_is_refused", ignored = false },
+]
+
+[[scenario]]
+id = "F25"
+title = "Prometheus, Grafana and trace backend unavailable"
+classification = "dependency_unavailable"
+result_kind = "real_etl"
+topology = "3 replicas, 2 workers"
+fault = "metrics port taken; no scraper"
+expected = "control and data plane unaffected"
+tests = [
+  { package = "ro-controller", target = "chaos_m7", name = "f25_t28_telemetry_unavailable", ignored = true },
+]
+
+[[scenario]]
+id = "F26"
+title = "Read-only diagnostic query fails"
+classification = "dependency_unavailable"
+result_kind = "real_etl"
+topology = "3 replicas, collector"
+fault = "collector store path cut"
+expected = "unknown, not zero; nothing released"
+tests = [
+  { package = "ro-controller", target = "chaos_m7", name = "f26_diagnostic_query_failure", ignored = true },
+  { package = "ro-controller", target = "", name = "collector::tests::t04_failed_or_stale_collection_exports_no_values", ignored = false },
+]
+
+[[scenario]]
+id = "F27"
+title = "Management proxy unavailable"
+classification = "dependency_unavailable"
+result_kind = "real_etl"
+topology = "3 replicas behind one proxy"
+fault = "proxy killed"
+expected = "direct replicas and CDC continue"
+tests = [
+  { package = "ro-controller", target = "chaos_m7", name = "f27_management_proxy_unavailable", ignored = true },
+]
+
+[[scenario]]
+id = "F28"
+title = "Controller graceful shutdown under load"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "3 replicas, 2 workers"
+fault = "SIGTERM of one replica"
+expected = "others continue; no worker reinitialization"
+tests = [
+  { package = "ro-controller", target = "e2e_m6", name = "e14_graceful_shutdown_of_one_replica_under_load", ignored = true },
+]
+
+[[scenario]]
+id = "F29"
+title = "Known terminal failure during concurrent reconciliation"
+classification = "safe_blocking"
+result_kind = "fake_runtime"
+topology = "2 replicas in-process; real ETL in e2e"
+fault = "failing state credentials"
+expected = "generation-correlated error kept; no unapproved retry"
+tests = [
+  { package = "ro-controller", target = "m6", name = "u04_duplicate_start_after_terminal_failure_does_not_restart", ignored = false },
+  { package = "ro-controller", target = "distributed", name = "c13_unrecorded_terminal_failure_suppresses_restart", ignored = false },
+  { package = "ro-controller", target = "e2e", name = "e11_terminal_failure_survives_controller_restart", ignored = true },
+  { package = "ro-controller", target = "e2e_m4", name = "e10_terminal_failure_releases_the_unit_and_keeps_the_quota", ignored = true },
+]
+
+[[scenario]]
+id = "F30"
+title = "Repeated fault storm with bounded retry"
+classification = "convergence"
+result_kind = "fake_runtime"
+topology = "3 replicas, 2 in-process workers"
+fault = "seeded flapping faults"
+expected = "bounded retries; no starvation; invariants hold"
+tests = [
+  { package = "ro-controller", target = "seeded_m7", name = "f30_fault_storm_is_bounded_and_does_not_starve", ignored = false },
+  { package = "ro-controller", target = "seeded_m7", name = "seeded_adversarial_run", ignored = false },
+]

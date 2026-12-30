@@ -1,5 +1,6 @@
 pub mod api;
 pub mod assess;
+pub mod collector;
 pub mod config;
 pub mod fleet;
 pub mod handover;

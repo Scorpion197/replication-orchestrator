@@ -1,0 +1,364 @@
+{
+  "uid": "ro-workers",
+  "title": "Workers and capacity",
+  "tags": [
+    "replication-orchestrator"
+  ],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "editable": false,
+  "panels": [
+    {
+      "id": 1,
+      "title": "Runs by state",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "Worker-local view.",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance, state) (ro_worker_runs)",
+          "legendFormat": "{{instance}} {{state}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "title": "Run starts",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance, result) (increase(ro_worker_run_starts_total[5m]))",
+          "legendFormat": "{{instance}} {{result}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "title": "Run exits",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance, class) (increase(ro_worker_run_exits_total[5m]))",
+          "legendFormat": "{{instance}} {{class}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "title": "Retirement p95",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(ro_worker_retirement_duration_seconds_bucket[15m])))",
+          "legendFormat": "p95",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "title": "Execution capacity",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "Values appear only while the collector group is fresh; \"unknown\" means no fresh data, not zero.",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ro_catalog_worker_capacity_units",
+          "legendFormat": "limit {{worker}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "ro_catalog_worker_execution_reserved_units",
+          "legendFormat": "reserved {{worker}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "ro_catalog_worker_target_hold_units",
+          "legendFormat": "holds {{worker}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "title": "Source quota",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "Values appear only while the collector group is fresh; \"unknown\" means no fresh data, not zero. A planning quota, not observed slots.",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ro_catalog_source_quota_units",
+          "legendFormat": "budget {{source}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "ro_catalog_source_reserved_units",
+          "legendFormat": "reserved {{source}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "title": "Command results",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (command_kind, result) (increase(ro_worker_command_results_total[5m]))",
+          "legendFormat": "{{command_kind}} {{result}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 8,
+      "title": "Process RSS",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "process_resident_memory_bytes{job=~\"worker|controller|collector\"}",
+          "legendFormat": "{{job}} {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    }
+  ]
+}

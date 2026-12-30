@@ -6,6 +6,7 @@ use ro_common::PipelineId;
 use serde::{Deserialize, Serialize};
 
 mod coordination;
+pub mod diag;
 mod handover;
 #[cfg(feature = "mem")]
 pub mod mem;

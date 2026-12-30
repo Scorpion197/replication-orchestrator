@@ -557,13 +557,32 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
     /// Commits one management mutation; with the request's idempotency key
     /// when there is one. A key that already committed answers `Replayed`.
     pub(crate) async fn commit(&self, mutation: Mutation) -> Result<Applied, ServiceError> {
-        match REQUEST.try_with(Clone::clone) {
-            Ok(key) => match self.store.mutate(&key, mutation, summary).await? {
-                Keyed::Applied(applied) => Ok(*applied),
-                Keyed::Replayed(stored) => Err(ServiceError::Replayed(stored)),
+        let operation = mutation_name(&mutation);
+        let result = match REQUEST.try_with(Clone::clone) {
+            Ok(key) => match self.store.mutate(&key, mutation, summary).await {
+                Ok(Keyed::Applied(applied)) => Ok(*applied),
+                Ok(Keyed::Replayed(stored)) => Err(ServiceError::Replayed(stored)),
+                Err(err) => Err(err.into()),
             },
-            Err(_) => Ok(self.store.apply(mutation).await?),
+            Err(_) => self.store.apply(mutation).await.map_err(Into::into),
+        };
+        let outcome = match &result {
+            Ok(_) => "committed",
+            Err(ServiceError::Replayed(_)) => "replayed",
+            Err(ServiceError::Store(StoreError::Unavailable(_))) => "unavailable",
+            Err(ServiceError::Store(
+                StoreError::StaleIntent { .. } | StoreError::IdempotencyConflict,
+            )) => "conflict",
+            Err(_) => "rejected",
+        };
+        ro_telemetry::inc(
+            ro_telemetry::INTENT_MUTATIONS_TOTAL,
+            &[("operation", operation), ("result", outcome)],
+        );
+        if outcome == "unavailable" {
+            warn!(operation, "mutation outcome unknown: the store did not confirm the commit");
         }
+        result
     }
 
     /// Adopts this replica's configuration as the shared one, or checks that
@@ -1473,5 +1492,21 @@ pub(crate) fn desired(intent: Intent) -> DesiredState {
     match intent {
         Intent::Running => DesiredState::Running,
         Intent::Stopped => DesiredState::Stopped,
+    }
+}
+
+fn mutation_name(mutation: &Mutation) -> &'static str {
+    match mutation {
+        Mutation::Create { .. } => "create",
+        Mutation::SetDesired { desired: DesiredState::Running, .. } => "start",
+        Mutation::SetDesired { .. } => "stop",
+        Mutation::Retry { .. } => "retry",
+        Mutation::Assign { .. } => "assign",
+        Mutation::Declare { .. } => "declare_resources",
+        Mutation::Recover(_) => "recover_worker",
+        Mutation::RequestHandover(_) => "request_handover",
+        Mutation::AdvanceHandover { .. } => "advance_handover",
+        Mutation::Maintenance { on: true, .. } => "drain",
+        Mutation::Maintenance { .. } => "undrain",
     }
 }

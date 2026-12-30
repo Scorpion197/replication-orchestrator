@@ -1,0 +1,18 @@
+[package]
+name = "ro-telemetry"
+description = "Metric catalog, bounded labels and the per-process Prometheus recorder."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+metrics = { version = "0.24", default-features = false }
+metrics-exporter-prometheus = { version = "0.17", default-features = false }
+metrics-process = "2.4"
+tokio = { workspace = true, features = ["net"] }
+tokio-util = { workspace = true }
+
+[lints]
+workspace = true

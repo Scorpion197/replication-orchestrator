@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
-    extract::{Path, Query, Request, State, rejection::JsonRejection},
+    extract::{MatchedPath, Path, Query, Request, State, rejection::JsonRejection},
     http::{HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -18,7 +18,7 @@ use ro_store::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tracing::{debug, error};
+use tracing::{Instrument, debug, error};
 
 use crate::{
     handover::{DrainBody, EvidenceBody, HandoverBody},
@@ -32,6 +32,8 @@ pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
 /// Set on a response replayed from an earlier request with the same key.
 pub const REPLAYED: &str = "idempotent-replayed";
 const MAX_BODY: usize = 1024 * 1024;
+/// Correlates one request across logs; generated when the client sends none.
+pub const REQUEST_ID: &str = "x-request-id";
 
 type Ctl<S, W> = State<Arc<Controller<S, W>>>;
 
@@ -39,6 +41,7 @@ pub fn router<S: Catalog, W: WorkerApi>(controller: Arc<Controller<S, W>>) -> Ro
     Router::new()
         .route("/healthz", get(|| async { Json(json!({ "status": "ok" })) }))
         .route("/readyz", get(readyz::<S, W>))
+        .route("/metrics", get(metrics_text))
         .route("/v1/pipelines", get(list::<S, W>).post(create::<S, W>))
         .route("/v1/pipelines/{id}", get(get_one::<S, W>))
         .route("/v1/pipelines/{id}/start", post(start::<S, W>))
@@ -65,8 +68,68 @@ pub fn router<S: Catalog, W: WorkerApi>(controller: Arc<Controller<S, W>>) -> Ro
         .fallback(|| async {
             ApiError::new(StatusCode::NOT_FOUND, "route_not_found", "no such route")
         })
-        .layer(middleware::from_fn_with_state(Arc::clone(&controller), idempotency::<S, W>))
+        // Route layers run after routing, so both see the route template.
+        .route_layer(middleware::from_fn_with_state(Arc::clone(&controller), idempotency::<S, W>))
+        .route_layer(middleware::from_fn_with_state(Arc::clone(&controller), observe::<S, W>))
         .with_state(controller)
+}
+
+/// Prometheus exposition of this process (controller and upstream metrics).
+async fn metrics_text() -> Response {
+    match ro_telemetry::global() {
+        Some(t) => ([("content-type", "text/plain; version=0.0.4")], t.render()).into_response(),
+        None => ApiError::new(StatusCode::NOT_FOUND, "metrics_disabled", "RO_METRICS=off")
+            .into_response(),
+    }
+}
+
+/// Counts and times each request by route template, and runs it in a span
+/// carrying the request id, which is echoed back.
+async fn observe<S: Catalog, W: WorkerApi>(
+    State(c): Ctl<S, W>,
+    request: Request,
+    next: Next,
+) -> Response {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let started = std::time::Instant::now();
+    let method = ro_telemetry::method_label(request.method().as_str());
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or_else(|| "unmatched".to_owned(), |p| p.as_str().to_owned());
+    let id = request
+        .headers()
+        .get(REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| valid_key(v) && v.len() <= 64)
+        .map_or_else(
+            || {
+                format!(
+                    "{}-{}",
+                    c.incarnation,
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                )
+            },
+            str::to_owned,
+        );
+    let span = tracing::info_span!("http", request_id = %id, method, route = %route);
+    let mut response = next.run(request).instrument(span.clone()).await;
+    let status = response.status().as_u16();
+    ro_telemetry::http_request(method, &route, status, started.elapsed());
+    if method != "GET" {
+        span.in_scope(|| {
+            tracing::info!(
+                status,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                replayed = response.headers().contains_key(REPLAYED),
+                "management request"
+            )
+        });
+    }
+    if let Ok(value) = HeaderValue::from_str(&id) {
+        response.headers_mut().insert(REQUEST_ID, value);
+    }
+    response
 }
 
 /// Binds every POST and PUT to its `Idempotency-Key`. A key that already

@@ -52,9 +52,45 @@ struct Counters {
     per_pipeline: Mutex<HashMap<PipelineId, (usize, usize)>>,
 }
 
+/// One effect boundary of a fake run: it starts when the run's task begins
+/// and ends when the task is gone (returned, failed, panicked or aborted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Effect {
+    /// Global order across every runtime sharing the witness.
+    pub seq: u64,
+    pub process: String,
+    pub pipeline_id: PipelineId,
+    pub run_id: RunId,
+    pub started: bool,
+}
+
+/// An exact, test-only record of effect boundaries across processes, so an
+/// observer can detect overlap that periodic polling would miss.
+#[derive(Debug, Clone, Default)]
+pub struct Witness(Arc<Mutex<Vec<Effect>>>);
+
+impl Witness {
+    fn record(&self, process: &str, pipeline_id: &PipelineId, run_id: &RunId, started: bool) {
+        let mut log = lock(&self.0);
+        let seq = log.len() as u64;
+        log.push(Effect {
+            seq,
+            process: process.to_owned(),
+            pipeline_id: pipeline_id.clone(),
+            run_id: *run_id,
+            started,
+        });
+    }
+
+    pub fn effects(&self) -> Vec<Effect> {
+        lock(&self.0).clone()
+    }
+}
+
 #[derive(Debug)]
 struct Shared {
     runs: mpsc::UnboundedSender<FakeRun>,
+    witness: Mutex<Option<(Witness, String)>>,
     default: Mutex<Behavior>,
     overrides: Mutex<HashMap<PipelineId, Behavior>>,
     quiescence: Mutex<HashMap<PipelineId, String>>,
@@ -89,6 +125,7 @@ impl FakeRuntime {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Shared {
             runs: tx,
+            witness: Mutex::new(None),
             default: Mutex::new(Behavior::default()),
             overrides: Mutex::new(HashMap::new()),
             quiescence: Mutex::new(HashMap::new()),
@@ -96,6 +133,11 @@ impl FakeRuntime {
             counters: Counters::default(),
         };
         (Self { shared: Arc::new(shared) }, FakeRuns(rx))
+    }
+
+    /// Records this runtime's effect boundaries under `process`.
+    pub fn set_witness(&self, witness: Witness, process: &str) {
+        *lock(&self.shared.witness) = Some((witness, process.to_owned()));
     }
 
     pub fn set_default(&self, behavior: Behavior) {
@@ -143,10 +185,14 @@ impl FakeRuntime {
 struct ActiveGuard {
     shared: Arc<Shared>,
     id: PipelineId,
+    run_id: RunId,
 }
 
 impl ActiveGuard {
-    fn enter(shared: Arc<Shared>, id: PipelineId) -> Self {
+    fn enter(shared: Arc<Shared>, id: PipelineId, run_id: RunId) -> Self {
+        if let Some((w, process)) = lock(&shared.witness).as_ref() {
+            w.record(process, &id, &run_id, true);
+        }
         let c = &shared.counters;
         c.started.fetch_add(1, Ordering::SeqCst);
         let now = c.active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -157,7 +203,7 @@ impl ActiveGuard {
             entry.0 += 1;
             entry.1 = entry.1.max(entry.0);
         }
-        Self { shared, id }
+        Self { shared, id, run_id }
     }
 }
 
@@ -169,6 +215,9 @@ impl Drop for ActiveGuard {
         c.active.fetch_sub(1, Ordering::SeqCst);
         if let Some(entry) = lock(&c.per_pipeline).get_mut(&self.id) {
             entry.0 -= 1;
+        }
+        if let Some((w, process)) = lock(&self.shared.witness).as_ref() {
+            w.record(process, &self.id, &self.run_id, false);
         }
     }
 }
@@ -182,7 +231,7 @@ impl ReplicationRuntime for FakeRuntime {
         let shared = Arc::clone(&self.shared);
         let behavior = self.behavior_for(&spec.id);
         async move {
-            let _guard = ActiveGuard::enter(Arc::clone(&shared), spec.id.clone());
+            let _guard = ActiveGuard::enter(Arc::clone(&shared), spec.id.clone(), ctx.run_id);
             let (tx, mut commands) = mpsc::unbounded_channel();
             let run = FakeRun {
                 pipeline_id: spec.id.clone(),

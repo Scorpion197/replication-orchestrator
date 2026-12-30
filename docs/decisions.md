@@ -1,10 +1,88 @@
-# Decision record (Milestones 1-6)
+# Decision record (Milestones 1-7)
 
-Short records of decisions and trade-offs. This file starts with the M6
-decisions and the answers to milestone6.md §19. The M5 design questions
+Short records of decisions and trade-offs. This file starts with the M7
+decisions and the answers to milestone7.md §19, then the M6 decisions and the
+answers to milestone6.md §19. The M5 design questions
 (milestone5.md §19) are answered in [handover-safety.md](handover-safety.md#4-answers-to-m5-19),
 next to the ETL investigation they depend on. Then come the other M5
 decisions and the M4 (§15), M3 (§15), M2 (§14) and M1 (§7) answers.
+
+## Decisions (M7)
+
+- **One recorder per process.** `ro-telemetry` installs one Prometheus recorder through the `metrics` facade. The pinned ETL engine uses the same facade, so its metrics appear on the worker's endpoint unchanged and nothing is counted twice.
+- **Shared state has one exporter.** Catalog aggregates come from `ro-controller collect`, a separate read-only process. Controllers export only their own activity.
+- **The collector holds no authority.** It connects with a role that has `SELECT` only and `default_transaction_read_only`, runs every query in a `READ ONLY` transaction, and has no code path that writes. T14 shows that even an explicit `READ WRITE` transaction is denied by privileges.
+- **Freshness gates values.** A group's values are exported only while its latest collection succeeded and is younger than `stale_after_ms`. Otherwise only `ro_collector_*` series remain. There are no last-good values and no zero fallbacks.
+- **Lineage check before distances.** Each source group remembers `pg_control_system().system_identifier`. A different identifier refuses that collection, and the next one starts the new lineage. Distances are always computed by the source server itself, from its own current position.
+- **Expected slots come from observation.** Only apply slots of pipelines a fresh shared observation reports running are expected. Table-sync slots are never expected, because ETL drops them when a table is synchronized.
+- **Benchmarks and chaos are tests.** Every B and F scenario is an `#[ignore]` test on the real process harness, or an in-process test where that is the right seam. `ro-harness run` executes the declarative suites, always runs restoration steps and writes evidence records.
+- **An exact effect witness for overlap.** The fake runtime can record every run's start and end into a shared, globally ordered log. The invariant observer checks overlap on that log, not on polled snapshots.
+- **No OpenTelemetry export.** Correlation uses structured logs: `x-request-id` on the HTTP span, `command_id` from the outbox to the worker. An exporter is optional in the spec and adds a dependency that could block; it is left out.
+
+## Answers to M7 spec §19
+
+1. **Shared gauges without double counting.**
+   - One collector per orchestration store reads the catalog and exports it. Controllers do not export catalog state at all.
+   - Controller metrics are local counters (requests, passes, attempts), which are meant to be summed over replicas.
+   - T03 checks that each shared gauge appears once with the right value.
+2. **Metric or trace.**
+   - Metrics: rates, durations and bounded states, with fixed label values.
+   - Logs and spans: anything that identifies one thing (pipeline, command, run, incarnation, request id, LSN, error text).
+   - The catalog in `observability/metrics.md` lists every label value; T02 shows 1,000 distinct identifiers produce one series.
+3. **Freshness without false zeros.**
+   - Every group exports `ro_collector_up`, last success time and snapshot age.
+   - Values are withheld when the group is stale or failed. An empty queue is exported as an observed `0`; a failed read exports nothing (T04, T05).
+   - Alerts on values therefore go silent when data is missing, and `TelemetryMissing` fires instead (T13, promtool test).
+4. **Which ETL signals mean what (pinned rev 35c8881).**
+   - Decoded: `etl_events_received_total`. Processed by the pipeline: `etl_events_processed_total`.
+   - Applied: `etl_clickhouse_insert_*` and `etl_destination_batch_write_duration_seconds` (the batch write returned).
+   - Acknowledged: `confirmed_flush_lsn` on the source and `flush_lsn` in `etl.replication_progress`.
+   - Query-visible: only a read of the `__current` view shows it. The harness measures it with markers.
+5. **Why confirmed flush does not prove delivery or handover safety.**
+   - It says what the server may discard, as reported by the client. It does not name rows or prove they are queryable in ClickHouse.
+   - It says nothing about other side effects of a run that is still alive. Handover safety needs the M5 retirement and quiescence evidence.
+   - F21 shows the expected direction: no flush progress while the destination is unavailable. That is consistent, but it is not a proof for every failure mode.
+6. **End-to-end latency without clock sync.**
+   - One harness process and one monotonic clock measure commit acknowledgment and the first query that sees the marker.
+   - Each sample has a lower bound (last miss) and an upper bound (first hit). A marker seen at the first probe has no known lower bound.
+7. **Coordinated omission and censored samples.**
+   - Load is open loop: requests are scheduled at fixed times whatever earlier ones do. Latency is measured from the scheduled time.
+   - The report keeps scheduled, issued, dropped, failed and timed-out counts. Timeouts stay as unresolved samples, never as successes or as non-execution.
+   - Percentiles are reported only with enough samples (p95 needs 20, p99 needs 100); otherwise the values are listed.
+8. **Detecting temporary unauthorized overlap.**
+   - The fake runtime records every run's start and end in one ordered log shared by all workers. The observer replays it and fails on any overlap (I04) or any run on a worker the pipeline was never assigned to (I02).
+   - Catalog snapshots are checked too, but they can miss short states; they are not used for overlap claims.
+   - For real ETL, there is no such witness. Overlap evidence there comes from the M5 protocol and the slot's single active consumer; that gap is stated in the failure matrix.
+9. **Pausing a controller after commit, before the result is persisted.**
+   - The test-only `RO_FAULT` seams from M6 (`after_claim`, `before_send`, `after_send`) pause or abort the process at exact points. They are compiled into the binary but need an explicit environment variable.
+   - In-process, the fleet transport can hold a command or drop its reply.
+10. **Lost response versus lost request.**
+    - A lost request never ran: a retry is a first delivery.
+    - A lost response may have run: the retry must return the same result and must not run twice. Only worker-side idempotency (generation order, stop barriers, tombstones) makes that safe.
+    - So a scenario that wants a lost response must prove the worker processed the command (F04 checks the delivery counter). Otherwise it is inconclusive.
+11. **Logical correctness versus physical duplicates.**
+    - The verifier reads the destination's `__current` view and compares every key and value with the model, including deletions.
+    - Identical extra copies count as physical duplicates. Copies that disagree are a divergence (T18).
+12. **Showing safety when the expected outcome is blocked.**
+    - The scenario declares blocking as its expected result, then checks the blocker is explicit (`worker_recovery_required`, a handover blocker) and that no unsafe effect happened (no run elsewhere, same slot, same generation).
+    - F14, F15 and F24 pass this way.
+13. **Isolating orchestration overhead.**
+    - B03 and B04 load only the control plane (synthetic catalog, labelled as such).
+    - B01 and B06 measure the data plane with one controller; B09 and B10 show replication continuing with controllers killed or stopped.
+    - B11 compares the same workload with telemetry on and off.
+14. **Monitoring failure independent of authorization.**
+    - No controller or worker reads a metric. Authorization comes only from the catalog and worker incarnations.
+    - Metrics listeners are optional: a failed bind logs a warning (F25). The collector is a separate process with a read-only role (T14, F26).
+15. **Limitations to explain before discussing results.**
+    - One laptop, Docker Desktop, every service sharing CPU and disk. Numbers describe this setup only.
+    - Short runs by default; percentiles only where sample counts allow.
+    - Synthetic catalog results are not ETL runtimes or slots.
+    - The real-ETL path has no exact effect witness; overlap safety there rests on the protocol and upstream behaviour.
+    - The management proxy and the orchestration database are single instances here.
+16. **Kubernetes.**
+    - Delegate: process restarts, scheduling of controller and worker pods, liveness probes on `/healthz`, readiness on `/readyz`, secrets, service discovery, rolling updates of controllers.
+    - Keep in the orchestrator: incarnation authority, recovery evidence, the outbox, budgets and holds, handovers. A pod restart is a new incarnation that still needs explicit recovery; Kubernetes cannot know whether the old process's external effects ended.
+    - Never let a readiness probe or a rescheduled pod imply that a pipeline may start elsewhere.
 
 ## Decisions (M6)
 

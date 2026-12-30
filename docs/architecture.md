@@ -1,9 +1,29 @@
-# Architecture (Milestones 1-6)
+# Architecture (Milestones 1-7)
 
 This document describes what is implemented now. It starts with the newest
 layer (M6 replicas), then M5 handover, M4 placement, M3 distributed execution
 and the M2 control plane; the rest describes the M1 worker runtime, which is
 unchanged apart from the small additions listed under "Runtime boundary".
+
+## Observability and verification (Milestone 7)
+
+Diagnostic only. No component reads a metric, a log or an alert to make a decision.
+
+```text
+ controllers (3) --/metrics--+
+ workers (3)     --/metrics--+--> Prometheus --> Grafana, alert rules --> runbooks
+ collector       --/metrics--+
+     |  read-only role, READ ONLY transactions
+     +--> orchestration catalog (one snapshot)
+     +--> each source cluster (pg_replication_slots, pg_control_system)
+```
+
+- **Process metrics.** `ro-telemetry` installs one Prometheus recorder per process. Controllers record their own API, store, reconcile and dispatch activity. Workers record local runs, commands and retirements, and the ETL engine's own metrics reach the same recorder.
+- **Collector.** `ro-controller collect` runs separately. Every interval it takes one consistent catalog snapshot and, per source cluster, reads managed slots with server-side WAL distances. Each group has its own freshness. Stale or failed groups export only freshness series.
+- **Logs.** `RO_LOG_FORMAT=json` gives structured logs. HTTP spans carry `x-request-id`; outbox and worker logs carry `command_id`, `pipeline_id`, `generation` and incarnation.
+- **Harness (`crates/harness`).** A seeded workload with a transaction log, a logical verifier, marker timing with bounds, an open-loop scheduler, summary statistics, evidence records, an invariant observer and a declarative suite runner.
+- **Test rigs.** `tests/support/ha.rs` runs three controller processes, the proxy and real workers. `tests/fleet` runs replicas and fake workers in one process, with an exact effect witness from the fake runtime.
+- **Suites.** `chaos/scenarios.toml` (F01-F30) and `benchmarks/scenarios.toml` (B01-B11) map each scenario to tests, restoration steps and a result kind.
 
 ## Highly available control plane (Milestone 6)
 

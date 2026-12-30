@@ -1,0 +1,24 @@
+# Reference deployment (M7): three controller replicas, three workers and one
+# collector, all on the host. Each target is scraped directly, never through
+# the management proxy. Diagnostic only: nothing reads these values back.
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: controller
+    static_configs:
+      - targets: ["host.docker.internal:9451", "host.docker.internal:9452", "host.docker.internal:9453"]
+        labels: { deployment: local }
+  - job_name: worker
+    static_configs:
+      - targets: ["host.docker.internal:9461", "host.docker.internal:9462", "host.docker.internal:9463"]
+        labels: { deployment: local }
+  - job_name: collector
+    static_configs:
+      - targets: ["host.docker.internal:9470"]
+        labels: { deployment: local }

@@ -186,6 +186,10 @@ impl<R: ReplicationRuntime> Agent<R> {
 
     pub fn apply_command(&self, command: IntentCommand) -> ApplyResult {
         let (outcome, message, execution) = self.inner.apply(&command);
+        ro_telemetry::inc(
+            ro_telemetry::WORKER_COMMAND_RESULTS_TOTAL,
+            &[("command_kind", "apply"), ("result", outcome.label())],
+        );
         let level_warn = matches!(
             outcome,
             ApplyOutcome::WrongTarget | ApplyOutcome::Conflict | ApplyOutcome::Invalid
@@ -212,6 +216,10 @@ impl<R: ReplicationRuntime> Agent<R> {
     /// verifies completion in the background. Replays return the same record.
     pub fn retire_command(&self, command: RetireCommand) -> RetireResult {
         let (outcome, message, retirement, verify) = self.inner.retire(&command);
+        ro_telemetry::inc(
+            ro_telemetry::WORKER_COMMAND_RESULTS_TOTAL,
+            &[("command_kind", "retire"), ("result", outcome.label())],
+        );
         if verify {
             let inner = Arc::clone(&self.inner);
             let assignment = command.assignment_id.clone();
@@ -591,6 +599,13 @@ impl<R: ReplicationRuntime> Inner<R> {
             t.record.cleanup_confirmed = cleanup;
             t.record.unresolved_effects = unresolved;
             t.record.completed_at = Some(SystemTime::now());
+            let elapsed = t.record.recognized_at.elapsed().unwrap_or_default();
+            let outcome = if state == RetirementState::Retired { "retired" } else { "blocked" };
+            ro_telemetry::observe(
+                ro_telemetry::WORKER_RETIREMENT_DURATION_SECONDS,
+                &[("outcome", outcome)],
+                elapsed,
+            );
             if state == RetirementState::Retired {
                 info!(pipeline_id = %id, %assignment_id, "assignment retired; quiescence verified");
             } else {

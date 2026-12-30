@@ -13,6 +13,7 @@ mem = []
 
 [dependencies]
 ro-common = { workspace = true }
+ro-telemetry = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

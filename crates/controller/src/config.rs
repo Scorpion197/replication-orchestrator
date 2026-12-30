@@ -33,6 +33,54 @@ pub struct AppConfig {
     pub source_clusters: BTreeMap<String, SourceCluster>,
     #[serde(default)]
     pub scheduler: SchedulerSettings,
+    /// The read-only diagnostic collector (`ro-controller collect`). Not part
+    /// of the configuration revision: it holds no authority.
+    #[serde(default)]
+    pub collector: Option<CollectorSettings>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectorSettings {
+    pub listen: SocketAddr,
+    #[serde(default = "default_collect_interval")]
+    pub interval_ms: u64,
+    /// Per query; also the connection timeout.
+    #[serde(default = "default_collect_timeout")]
+    pub timeout_ms: u64,
+    /// Values older than this are not exported.
+    #[serde(default = "default_collect_stale")]
+    pub stale_after_ms: u64,
+    /// A read-only role on the orchestration database.
+    pub store_user: String,
+    #[serde(default)]
+    pub store_password: Option<SecretRef>,
+    /// Source clusters to inspect, by cluster id.
+    #[serde(default)]
+    pub sources: BTreeMap<String, CollectorSource>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectorSource {
+    /// A source profile of the cluster: host, port and database come from it.
+    pub profile: String,
+    /// A monitoring role (pg_monitor), not the replication user.
+    pub user: String,
+    #[serde(default)]
+    pub password: Option<SecretRef>,
+}
+
+fn default_collect_interval() -> u64 {
+    5_000
+}
+
+fn default_collect_timeout() -> u64 {
+    2_000
+}
+
+fn default_collect_stale() -> u64 {
+    15_000
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -148,6 +196,10 @@ pub struct ControllerSettings {
     /// incarnation. Defaults to `controller`.
     #[serde(default)]
     pub replica_id: Option<String>,
+    /// Internal Prometheus endpoint (`GET /metrics`). Scrape each replica
+    /// here, not through the management proxy.
+    #[serde(default)]
+    pub metrics_listen: Option<SocketAddr>,
     /// How long a delivery claim excludes other senders. Longer than an RPC.
     #[serde(default = "default_claim_ttl")]
     pub claim_ttl_ms: u64,
@@ -238,6 +290,7 @@ impl Default for ControllerSettings {
             handover_interval_ms: default_handover_interval(),
             handover_concurrency: default_concurrency(),
             replica_id: None,
+            metrics_listen: None,
             claim_ttl_ms: default_claim_ttl(),
             heartbeat_interval_ms: default_heartbeat(),
             outbox_interval_ms: default_outbox_interval(),

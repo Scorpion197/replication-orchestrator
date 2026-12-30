@@ -1,0 +1,327 @@
+{
+  "uid": "ro-overview",
+  "title": "Orchestrator overview",
+  "tags": [
+    "replication-orchestrator"
+  ],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "editable": false,
+  "panels": [
+    {
+      "id": 1,
+      "title": "Ready controllers",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "Expected 3.",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count(ro_controller_ready == 1)",
+          "legendFormat": "ready",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 2,
+      "title": "Collector freshness",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "Values appear only while the collector group is fresh; \"unknown\" means no fresh data, not zero.",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ro_collector_up",
+          "legendFormat": "{{group}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 3,
+      "title": "Pipelines by condition",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "Values appear only while the collector group is fresh; \"unknown\" means no fresh data, not zero.",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (desired, condition) (ro_catalog_pipelines)",
+          "legendFormat": "{{desired}} / {{condition}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "title": "Pending work",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "Values appear only while the collector group is fresh; \"unknown\" means no fresh data, not zero.",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ro_catalog_pending_work",
+          "legendFormat": "{{work_kind}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "title": "Oldest pending work",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "Values appear only while the collector group is fresh; \"unknown\" means no fresh data, not zero.",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ro_catalog_oldest_pending_seconds",
+          "legendFormat": "{{work_kind}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "title": "Terminal blockers",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "Values appear only while the collector group is fresh; \"unknown\" means no fresh data, not zero.",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ro_catalog_terminal_blockers",
+          "legendFormat": "{{reason}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "title": "Worker observations",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "Stale or missing means unknown status, not stopped.",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ro_catalog_worker_observations",
+          "legendFormat": "{{freshness}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 8,
+      "title": "Replication errors (5m)",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ro-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance, category) (increase(ro_worker_replication_errors_total[5m]))",
+          "legendFormat": "{{instance}} {{category}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ro-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "unknown"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        }
+      }
+    }
+  ]
+}

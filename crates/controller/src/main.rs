@@ -15,11 +15,12 @@ use tracing::{error, info, warn};
 
 const USAGE: &str = "\
 usage:
-  ro-controller run --config <file> [--replica-id <id>] [--listen <addr>] [--adopt-config]
+  ro-controller run --config <file> [--replica-id <id>] [--listen <addr>] [--metrics-listen <addr>] [--adopt-config]
   ro-controller migrate --config <file>
   ro-controller validate --config <file>
   ro-controller prepare-source --config <file> --admin-user <role> --admin-password-env <VAR>
-  ro-controller proxy --listen <addr> --backends <addr,addr,...>";
+  ro-controller proxy --listen <addr> --backends <addr,addr,...>
+  ro-controller collect --config <file>      read-only diagnostic collector ([collector])";
 
 #[derive(Debug, Default)]
 struct Args {
@@ -29,6 +30,7 @@ struct Args {
     admin_password_env: Option<String>,
     replica_id: Option<String>,
     listen: Option<SocketAddr>,
+    metrics_listen: Option<SocketAddr>,
     adopt_config: bool,
     backends: Vec<SocketAddr>,
 }
@@ -45,6 +47,10 @@ fn parse_args() -> Result<Args, String> {
             "--replica-id" => args.replica_id = Some(value()?),
             "--listen" => {
                 args.listen = Some(value()?.parse().map_err(|e| format!("--listen: {e}"))?);
+            }
+            "--metrics-listen" => {
+                args.metrics_listen =
+                    Some(value()?.parse().map_err(|e| format!("--metrics-listen: {e}"))?);
             }
             "--adopt-config" => args.adopt_config = true,
             "--backends" => {
@@ -72,6 +78,9 @@ fn main() -> ExitCode {
         }
     };
     init_logging();
+    if args.command == "run" || args.command == "collect" {
+        ro_telemetry::install();
+    }
     if args.command == "proxy" {
         return run_proxy(&args);
     }
@@ -86,6 +95,9 @@ fn main() -> ExitCode {
             }
             if let Some(listen) = args.listen {
                 config.controller.listen = listen;
+            }
+            if let Some(listen) = args.metrics_listen {
+                config.controller.metrics_listen = Some(listen);
             }
             if let Err(err) = config.validate() {
                 eprintln!("{err}");
@@ -125,8 +137,33 @@ fn main() -> ExitCode {
             }
         }),
         "run" => runtime.block_on(run(config, args.adopt_config)),
+        "collect" => runtime.block_on(run_collector(config)),
         other => {
             eprintln!("error: unknown command {other:?}\n{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+async fn run_collector(config: AppConfig) -> ExitCode {
+    let issues = ro_controller::collector::validate(&config);
+    if !issues.is_empty() {
+        for issue in issues {
+            eprintln!("error: {issue}");
+        }
+        return ExitCode::from(2);
+    }
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        let signal = termination_signal().await;
+        info!(signal, "collector stopping");
+        stop.cancel();
+    });
+    match ro_controller::collector::run(&config, &EnvSecrets, cancel).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
             ExitCode::from(2)
         }
     }
@@ -268,6 +305,21 @@ async fn run(config: AppConfig, adopt_config: bool) -> ExitCode {
         }
     };
     info!(store = %config.store.describe(), "orchestration store migrated");
+    if let Some(addr) = config.controller.metrics_listen {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => {
+                let render = ro_telemetry::server::global_render(|| {});
+                tokio::spawn(ro_telemetry::server::serve(
+                    listener,
+                    render,
+                    CancellationToken::new(),
+                ));
+                info!(metrics_listen = %addr, "metrics endpoint serving");
+            }
+            // Diagnostics are optional: the replica serves without them.
+            Err(err) => warn!(metrics_listen = %addr, error = %err, "metrics endpoint not started"),
+        }
+    }
 
     let mut fleet_error = None;
     let fleet = Fleet::new(&config.workers, &config.controller, |entry| {

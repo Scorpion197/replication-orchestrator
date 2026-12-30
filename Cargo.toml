@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/common", "crates/protocol", "crates/replication", "crates/scheduler", "crates/worker", "crates/store", "crates/controller"]
+members = ["crates/common", "crates/protocol", "crates/replication", "crates/scheduler", "crates/worker", "crates/store", "crates/controller", "crates/telemetry", "crates/harness"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,13 +17,14 @@ ro-replication = { path = "crates/replication" }
 ro-scheduler = { path = "crates/scheduler" }
 ro-store = { path = "crates/store" }
 ro-worker = { path = "crates/worker" }
+ro-telemetry = { path = "crates/telemetry" }
 
 # Supabase ETL pinned to an exact, tested revision (see docs/decisions.md).
 etl = { git = "https://github.com/supabase/etl", rev = "35c8881d8affd0d3263488e6863d45bd00ee641c", default-features = false, features = ["tls-rustls-ring"] }
 etl-config = { git = "https://github.com/supabase/etl", rev = "35c8881d8affd0d3263488e6863d45bd00ee641c", default-features = false }
 etl-destinations = { git = "https://github.com/supabase/etl", rev = "35c8881d8affd0d3263488e6863d45bd00ee641c", default-features = false, features = ["clickhouse", "tls-rustls-ring"] }
 
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "query"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "query", "matched-path"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
 prost = "0.14.6"
 protox = "0.9.1"

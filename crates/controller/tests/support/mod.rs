@@ -25,6 +25,9 @@ use sqlx::{
 use tokio::{net::TcpListener, sync::OnceCell};
 use tokio_util::sync::CancellationToken;
 
+pub mod data;
+pub mod ha;
+
 pub const WRONG_PASSWORD: &str = "it-wrong-password-41c9e2";
 pub const FLAKY_ENV: &str = "RO_IT_FLAKY_STATE_PASSWORD";
 
@@ -1025,6 +1028,17 @@ impl WorkerProcess {
         listen: SocketAddr,
         flaky_ok: bool,
     ) -> Self {
+        Self::spawn_with(config, id, listen, flaky_ok, &[]).await
+    }
+
+    /// With extra environment, for example `RO_METRICS=off`.
+    pub async fn spawn_with(
+        config: &std::path::Path,
+        id: &str,
+        listen: SocketAddr,
+        flaky_ok: bool,
+        extra: &[(String, String)],
+    ) -> Self {
         static RUN: AtomicU32 = AtomicU32::new(0);
         let n = RUN.fetch_add(1, Ordering::Relaxed);
         let stdout = config.with_extension(format!("run{n}.out"));
@@ -1042,6 +1056,7 @@ impl WorkerProcess {
         for (name, value) in secret_env(flaky_ok) {
             command.env(name, value);
         }
+        command.envs(extra.iter().cloned());
         let child = command.spawn().expect("cannot spawn ro-worker");
         let mut incarnation = None;
         let ok = wait_until(Duration::from_secs(30), || {
@@ -1080,6 +1095,10 @@ impl WorkerProcess {
                 panic!("worker did not exit within {deadline:?}\n{}", self.stderr());
             }
         }
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
     }
 
     /// SIGKILL: no cleanup at all.

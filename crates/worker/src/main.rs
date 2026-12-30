@@ -61,6 +61,9 @@ fn main() -> ExitCode {
         }
     };
     logging::init();
+    if args.command == "serve" || args.command == "run" {
+        ro_telemetry::install();
+    }
 
     let Some(path) = args.config.clone() else {
         eprintln!("error: --config is required\n{USAGE}");
@@ -250,6 +253,17 @@ async fn serve(config: ManagedConfig) -> ExitCode {
         listener,
         stop_rpc.clone().cancelled_owned(),
     ));
+    let stop_metrics = CancellationToken::new();
+    if let Some(addr) = config.agent.metrics_listen {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => {
+                tokio::spawn(ro_worker::metrics::serve(l, manager.clone(), stop_metrics.clone()));
+                info!(metrics_listen = %addr, "metrics endpoint serving");
+            }
+            // Diagnostics are optional: the worker serves without them.
+            Err(err) => warn!(metrics_listen = %addr, error = %err, "metrics endpoint not started"),
+        }
+    }
     info!(worker_id = %config.agent.id, %incarnation, listen = %config.agent.listen,
         max_active_executions = config.worker.max_active_executions, "worker serving");
     println!(
@@ -268,6 +282,7 @@ async fn serve(config: ManagedConfig) -> ExitCode {
         }
     };
     stop_rpc.cancel();
+    stop_metrics.cancel();
     match tokio::time::timeout(std::time::Duration::from_secs(5), server).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(err))) => warn!(error = %err, "worker RPC server stopped with an error"),

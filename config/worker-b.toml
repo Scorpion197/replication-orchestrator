@@ -5,6 +5,8 @@
 id = "worker-b"
 # Loopback only: the gRPC endpoint has no authentication.
 listen = "127.0.0.1:50062"
+# Internal Prometheus endpoint (M7).
+metrics_listen = "127.0.0.1:9462"
 
 [worker]
 max_active_executions = 2

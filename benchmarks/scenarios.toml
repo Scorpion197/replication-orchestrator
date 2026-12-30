@@ -1,0 +1,124 @@
+# M7 benchmarks for `ro-harness run benchmarks/scenarios.toml`. Parameters
+# come from RO_B* variables (see docs/benchmark-report.md).
+
+[[scenario]]
+id = "B01"
+title = "Real ETL baseline"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "1 controller, 1 worker"
+fault = "none"
+expected = "measured values recorded with the declared verification"
+timeout_s = 3600
+tests = [ { package = "ro-controller", target = "bench_m7", name = "b01_real_etl_baseline", ignored = true }]
+
+[[scenario]]
+id = "B02"
+title = "Concurrent replication"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "3 controllers, 3 workers, 4 pipelines"
+fault = "none"
+expected = "measured values recorded with the declared verification"
+timeout_s = 3600
+tests = [ { package = "ro-controller", target = "bench_m7", name = "b02_concurrent_replication", ignored = true }]
+
+[[scenario]]
+id = "B03"
+title = "Management throughput"
+classification = "convergence"
+result_kind = "synthetic_catalog"
+topology = "3 controllers, synthetic catalog"
+fault = "none"
+expected = "measured values recorded with the declared verification"
+timeout_s = 3600
+tests = [ { package = "ro-controller", target = "bench_m7", name = "b03_management_throughput", ignored = true }]
+
+[[scenario]]
+id = "B04"
+title = "Control-plane scaling"
+classification = "convergence"
+result_kind = "synthetic_catalog"
+topology = "1 vs 3 controllers"
+fault = "none"
+expected = "measured values recorded with the declared verification"
+timeout_s = 3600
+tests = [ { package = "ro-controller", target = "bench_m7", name = "b04_control_plane_scaling", ignored = true }]
+
+[[scenario]]
+id = "B05"
+title = "Saturated capacity"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "3 controllers, 2 workers limit 1"
+fault = "none"
+expected = "measured values recorded with the declared verification"
+timeout_s = 3600
+tests = [ { package = "ro-controller", target = "bench_m7", name = "b05_saturated_capacity", ignored = true }]
+
+[[scenario]]
+id = "B06"
+title = "Sustained CDC"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "1 controller, 1 worker"
+fault = "none"
+expected = "measured values recorded with the declared verification"
+timeout_s = 3600
+tests = [ { package = "ro-controller", target = "bench_m7", name = "b06_sustained_cdc", ignored = true }]
+
+[[scenario]]
+id = "B07"
+title = "Backlog and catch-up"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "1 controller, 1 worker"
+fault = "see B07 in docs/benchmark-report.md"
+expected = "measured values recorded with the declared verification"
+timeout_s = 3600
+tests = [ { package = "ro-controller", target = "bench_m7", name = "b07_backlog_and_catch_up", ignored = true }]
+restore = ["scripts/unpause.sh clickhouse"]
+
+[[scenario]]
+id = "B08"
+title = "Planned relocation"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "3 controllers, 2 workers"
+fault = "none"
+expected = "measured values recorded with the declared verification"
+timeout_s = 3600
+tests = [ { package = "ro-controller", target = "bench_m7", name = "b08_planned_relocation", ignored = true }]
+
+[[scenario]]
+id = "B09"
+title = "Controller crash under load"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "3 controllers, 2 workers"
+fault = "see B09 in docs/benchmark-report.md"
+expected = "measured values recorded with the declared verification"
+timeout_s = 3600
+tests = [ { package = "ro-controller", target = "bench_m7", name = "b09_controller_crash_under_load", ignored = true }]
+
+[[scenario]]
+id = "B10"
+title = "All controllers unavailable"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "3 controllers, 2 workers"
+fault = "see B10 in docs/benchmark-report.md"
+expected = "measured values recorded with the declared verification"
+timeout_s = 3600
+tests = [ { package = "ro-controller", target = "bench_m7", name = "b10_all_controllers_unavailable", ignored = true }]
+
+[[scenario]]
+id = "B11"
+title = "Instrumentation overhead"
+classification = "convergence"
+result_kind = "real_etl"
+topology = "1 controller, 1 worker"
+fault = "none"
+expected = "measured values recorded with the declared verification"
+timeout_s = 3600
+tests = [ { package = "ro-controller", target = "bench_m7", name = "b11_instrumentation_overhead", ignored = true }]

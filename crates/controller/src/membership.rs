@@ -113,20 +113,28 @@ pub async fn run<S: Catalog, W: WorkerApi>(
     let mut registered = false;
     let interval = controller.settings.heartbeat_interval();
     loop {
-        if !registered {
+        let db_ok = if !registered {
             match controller.store.register_controller(&boot).await {
                 Ok(()) => {
                     registered = true;
                     info!(replica_id = %boot.replica_id, incarnation = %boot.incarnation,
                         config_revision = %boot.config_revision, "controller replica registered");
+                    true
                 }
-                Err(err) => debug!(error = %err, "controller registration deferred"),
+                Err(err) => {
+                    debug!(error = %err, "controller registration deferred");
+                    false
+                }
             }
         } else if let Err(err) =
             controller.store.heartbeat_controller(&controller.incarnation, false).await
         {
             debug!(error = %err, "controller heartbeat skipped");
-        }
+            false
+        } else {
+            true
+        };
+        ro_telemetry::set(ro_telemetry::CONTROLLER_DB_AVAILABLE, &[], f64::from(u8::from(db_ok)));
         // Another replica may have adopted a new configuration meanwhile.
         if let Err(err) = controller.adopt_config(false).await {
             debug!(error = %err, "configuration not rechecked");
@@ -135,6 +143,14 @@ pub async fn run<S: Catalog, W: WorkerApi>(
             Ok(list) => controller.shared.replace(list),
             Err(err) => debug!(error = %err, "shared observations not refreshed"),
         }
+        let compatible = controller.health.config_problem().is_none();
+        ro_telemetry::set(
+            ro_telemetry::CONTROLLER_CONFIG_COMPATIBLE,
+            &[],
+            f64::from(u8::from(compatible)),
+        );
+        let (ready, _) = controller.ready().await;
+        ro_telemetry::set(ro_telemetry::CONTROLLER_READY, &[], f64::from(u8::from(ready)));
         tokio::select! {
             () = cancel.cancelled() => break,
             () = tokio::time::sleep(interval) => {}

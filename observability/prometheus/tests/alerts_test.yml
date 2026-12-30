@@ -1,0 +1,89 @@
+# promtool test rules (T10, T13). Run: scripts/observability.sh check
+rule_files:
+  - ../alerts.yml
+evaluation_interval: 15s
+
+tests:
+  # T13: a stale collector exports no catalog values. No value alert fires;
+  # TelemetryMissing does.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="collector",instance="c:9470"}'
+        values: '1x20'
+      - series: 'ro_collector_up{job="collector",instance="c:9470",group="catalog"}'
+        values: '0x20'
+      - series: 'ro_controller_ready{instance="a"}'
+        values: '1x20'
+      - series: 'ro_controller_ready{instance="b"}'
+        values: '1x20'
+      - series: 'ro_controller_ready{instance="c"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ReconciliationStalled
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ControllerDegraded
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: TelemetryMissing
+        exp_alerts:
+          - exp_labels: { severity: warning, owner: observability, job: collector, instance: "c:9470", group: catalog }
+            exp_annotations:
+              summary: "Telemetry missing: collector c:9470 catalog"
+              action: Treat affected health as unknown. Check /readyz and the API directly. Change nothing because of it.
+              runbook: docs/runbooks/telemetry-outage.md
+
+  # Fresh pending work older than 60 s fires; an empty queue (0) does not.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="collector",instance="c:9470"}'
+        values: '1x20'
+      - series: 'ro_catalog_oldest_pending_seconds{work_kind="command_claimed"}'
+        values: '70+15x20'
+      - series: 'ro_catalog_oldest_pending_seconds{work_kind="admission_queue"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ReconciliationStalled
+        exp_alerts:
+          - exp_labels: { severity: warning, owner: control-plane }
+            exp_annotations:
+              summary: Oldest pending work is 3m 10s old
+              action: Inspect /v1/outbox, /v1/scheduling/queue and blockers. Do not release reservations.
+              runbook: docs/runbooks/queue-capacity-saturation.md
+
+  # No controller scraped at all is a degraded and unavailable control plane,
+  # not an absent alert.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="collector",instance="c:9470"}'
+        values: '1x20'
+      - series: 'ro_controller_ready{instance="a"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ManagementUnavailable
+        exp_alerts:
+          - exp_labels: { severity: critical, owner: control-plane }
+            exp_annotations:
+              summary: No ready controller replica is scraped
+              action: Check the proxy, the store and each replica's /readyz. Replication does not depend on controllers; verify it separately.
+              runbook: docs/runbooks/management-db-outage.md
+
+  # T10: a counter reset (worker restart) still counts as an increase.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="collector",instance="c:9470"}'
+        values: '1x20'
+      - series: 'ro_worker_replication_errors_total{instance="w:9461",category="destination"}'
+        values: '0 0 2 3 0 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ReplicationErrors
+        exp_alerts:
+          - exp_labels: { severity: warning, owner: data-plane, instance: "w:9461" }
+            exp_annotations:
+              summary: "Replication errors on w:9461"
+              action: Inspect the pipeline's failure, ETL table state and the destination. Retry only through the API.
+              runbook: docs/runbooks/destination-source-outage.md

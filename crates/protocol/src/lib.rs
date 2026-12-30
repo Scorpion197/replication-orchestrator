@@ -153,6 +153,25 @@ pub enum ApplyOutcome {
     AssignmentRetired,
 }
 
+impl ApplyOutcome {
+    /// A bounded metric label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::AlreadyApplied => "already_applied",
+            Self::CapacityUnavailable => "capacity_unavailable",
+            Self::WaitingForStop => "waiting_for_stop",
+            Self::StaleGeneration => "stale_generation",
+            Self::WrongTarget => "wrong_target",
+            Self::Conflict => "conflict",
+            Self::CleanupUnconfirmed => "cleanup_unconfirmed",
+            Self::Draining => "draining",
+            Self::Invalid => "invalid",
+            Self::AssignmentRetired => "assignment_retired",
+        }
+    }
+}
+
 impl fmt::Display for ApplyOutcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self, f)
@@ -231,6 +250,18 @@ pub enum RetireOutcome {
     WrongTarget,
     Conflict,
     HistoryFull,
+}
+
+impl RetireOutcome {
+    /// A bounded metric label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Recognized => "recognized",
+            Self::WrongTarget => "wrong_target",
+            Self::Conflict => "conflict",
+            Self::HistoryFull => "history_full",
+        }
+    }
 }
 
 impl fmt::Display for RetireOutcome {

@@ -167,17 +167,31 @@ impl PgStore {
         &self,
         op: impl Future<Output = Result<T, sqlx::Error>>,
     ) -> Result<T, StoreError> {
-        match tokio::time::timeout(self.op_timeout, op).await {
+        let started = std::time::Instant::now();
+        let result = match tokio::time::timeout(self.op_timeout, op).await {
             Ok(result) => result.map_err(map_err),
             Err(_) => Err(StoreError::Unavailable("operation timed out; outcome unknown".into())),
-        }
+        };
+        record_transaction("statement", &result, started.elapsed());
+        result
     }
 
     /// Runs a whole transaction, retrying it with fresh inputs after a
     /// serialization failure or deadlock (up to 3 times) or a lost unique-key
     /// race (once). `make` must start a new transaction each time; nothing
     /// external happens inside it.
-    async fn retrying<T, F, Fut>(&self, make: F) -> Result<T, StoreError>
+    async fn retrying<T, F, Fut>(&self, operation: &'static str, make: F) -> Result<T, StoreError>
+    where
+        F: Fn() -> Fut + Send,
+        Fut: Future<Output = Result<T, sqlx::Error>> + Send,
+    {
+        let started = std::time::Instant::now();
+        let result = self.retry_loop(make).await;
+        record_transaction(operation, &result, started.elapsed());
+        result
+    }
+
+    async fn retry_loop<T, F, Fut>(&self, make: F) -> Result<T, StoreError>
     where
         F: Fn() -> Fut + Send,
         Fut: Future<Output = Result<T, sqlx::Error>> + Send,
@@ -198,15 +212,17 @@ impl PgStore {
                 sqlx::Error::Database(db) => db.code().map(|c| c.into_owned()),
                 _ => None,
             };
-            let retry = match code.as_deref() {
-                Some("40001" | "40P01") => attempt < 4,
-                Some("23505") => attempt < 2,
-                _ => false,
+            let (retry, reason) = match code.as_deref() {
+                Some("40001") => (attempt < 4, "serialization"),
+                Some("40P01") => (attempt < 4, "deadlock"),
+                Some("23505") => (attempt < 2, "unique_race"),
+                _ => (false, ""),
             };
             if !retry {
                 return Err(map_err(err));
             }
             TX_RETRIES.fetch_add(1, Ordering::Relaxed);
+            ro_telemetry::inc(ro_telemetry::STORE_RETRIES_TOTAL, &[("reason", reason)]);
             tracing::debug!(
                 code = code.as_deref().unwrap_or_default(),
                 attempt,
@@ -225,7 +241,7 @@ impl PgStore {
             }
             Ok(result)
         };
-        self.retrying(work).await?
+        self.retrying("mutation", work).await?
     }
 
     async fn fetch_optional(&self, id: &PipelineId) -> Result<Option<PipelineRecord>, StoreError> {
@@ -298,6 +314,27 @@ fn units(value: i32) -> Result<u32, StoreError> {
 
 fn sql_units(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
+}
+
+fn record_transaction<T>(
+    operation: &'static str,
+    result: &Result<T, StoreError>,
+    elapsed: std::time::Duration,
+) {
+    let outcome = match result {
+        Ok(_) => "ok",
+        Err(StoreError::Unavailable(_)) => "unavailable",
+        Err(_) => "error",
+    };
+    ro_telemetry::inc(
+        ro_telemetry::STORE_TRANSACTIONS_TOTAL,
+        &[("operation", operation), ("result", outcome)],
+    );
+    ro_telemetry::observe(
+        ro_telemetry::STORE_TRANSACTION_DURATION_SECONDS,
+        &[("operation", operation)],
+        elapsed,
+    );
 }
 
 fn sql_generation(value: u64) -> i64 {
@@ -799,7 +836,7 @@ impl Catalog for PgStore {
             sync_budgets_in(&mut tx, budgets).await?;
             tx.commit().await
         };
-        self.retrying(work).await
+        self.retrying("sync_budgets", work).await
     }
 
     async fn budgets(&self) -> Result<Budgets, StoreError> {
@@ -924,7 +961,7 @@ impl Catalog for PgStore {
             tx.commit().await?;
             Ok(Ok(row))
         };
-        match self.retrying(work).await? {
+        match self.retrying("place", work).await? {
             Ok(Some(row)) => Ok(PlaceOutcome::Placed(Box::new(decode(&row)?))),
             Ok(None) => Err(StoreError::NotFound(p.pipeline_id.clone())),
             Err(rejection) => Ok(PlaceOutcome::Rejected(rejection)),
@@ -1020,7 +1057,7 @@ impl Catalog for PgStore {
             tx.commit().await?;
             Ok(AdmitOutcome::Reserved)
         };
-        self.retrying(work).await
+        self.retrying("admit", work).await
     }
 
     async fn release_execution(
@@ -1196,7 +1233,7 @@ impl Catalog for PgStore {
             tx.commit().await?;
             Ok(Ok(updated.ok_or(sqlx::Error::RowNotFound)?))
         };
-        handover_result(self.retrying(work).await?, &t.handover_id)
+        handover_result(self.retrying("reserve_target", work).await?, &t.handover_id)
     }
 
     async fn advance_handover(
@@ -1357,7 +1394,7 @@ impl Catalog for PgStore {
             tx.commit().await?;
             Ok(Ok(updated.ok_or(sqlx::Error::RowNotFound)?))
         };
-        handover_result(self.retrying(work).await?, &c.handover_id)
+        handover_result(self.retrying("cutover", work).await?, &c.handover_id)
     }
 
     async fn set_handover_blocker(
@@ -1494,7 +1531,7 @@ impl Catalog for PgStore {
             tx.commit().await?;
             Ok(Ok(Keyed::Applied(Box::new(applied))))
         };
-        self.retrying(work).await?
+        self.retrying("keyed_mutation", work).await?
     }
 
     async fn apply(&self, mutation: Mutation) -> Result<Applied, StoreError> {

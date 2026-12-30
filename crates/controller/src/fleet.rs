@@ -286,6 +286,14 @@ pub async fn poll<S: Catalog, W: WorkerApi>(
         st.received_at = Some(Instant::now());
         st.received_wall = Some(Utc::now());
         let verified = st.verification == Verification::Verified;
+        let label = match &st.verification {
+            Verification::Verified => "accepted",
+            Verification::RecoveryRequired { .. } => "unexpected_incarnation",
+            Verification::IdentityConflict(_) => "wrong_worker",
+            Verification::Incompatible(_) => "incompatible",
+            _ => "unverified",
+        };
+        ro_telemetry::inc(ro_telemetry::OBSERVATIONS_TOTAL, &[("result", label)]);
         let report = verified.then(|| ObservationReport {
             worker_id: slot.id.clone(),
             incarnation: info.incarnation.clone(),
@@ -302,9 +310,18 @@ pub async fn poll<S: Catalog, W: WorkerApi>(
     slot.observed.notify_one();
     if let Some(report) = report {
         match store.publish_observation(&report).await {
-            Ok(ObservationOutcome::Accepted | ObservationOutcome::Stale { .. }) => {}
-            Ok(ObservationOutcome::NotAuthorized) => debug!(worker_id = %slot.id,
-                "shared observation refused: incarnation no longer authorized"),
+            Ok(ObservationOutcome::Accepted) => {}
+            Ok(ObservationOutcome::Stale { .. }) => {
+                ro_telemetry::inc(ro_telemetry::OBSERVATIONS_TOTAL, &[("result", "shared_stale")]);
+            }
+            Ok(ObservationOutcome::NotAuthorized) => {
+                ro_telemetry::inc(
+                    ro_telemetry::OBSERVATIONS_TOTAL,
+                    &[("result", "shared_rejected")],
+                );
+                debug!(worker_id = %slot.id,
+                    "shared observation refused: incarnation no longer authorized");
+            }
             Err(err) => {
                 debug!(worker_id = %slot.id, error = %err, "shared observation not published")
             }
@@ -313,6 +330,7 @@ pub async fn poll<S: Catalog, W: WorkerApi>(
 }
 
 fn record_failure<W: WorkerApi>(slot: &WorkerSlot<W>, settings: &ControllerSettings, error: &str) {
+    ro_telemetry::inc(ro_telemetry::OBSERVATIONS_TOTAL, &[("result", "transport_error")]);
     let mut st = slot.lock();
     st.consecutive_failures = st.consecutive_failures.saturating_add(1);
     st.latest_ok = false;

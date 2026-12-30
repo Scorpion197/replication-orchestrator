@@ -4,7 +4,7 @@ A fault-tolerant control plane for PostgreSQL replication pipelines, built in
 Rust on top of [Supabase ETL](https://github.com/supabase/etl). This is an
 independent project, not Supabase's managed control plane.
 
-**Status: Milestone 6, highly available control plane.**
+**Status: Milestone 7, observability, benchmarks and chaos testing.**
 
 - **M1 (runtime).** A worker embeds Supabase ETL and supervises many
   independent PostgreSQL → ClickHouse pipelines, with local uniqueness,
@@ -29,6 +29,11 @@ independent project, not Supabase's managed control plane.
   tracking. Worker observations are shared and ordered. API idempotency keys
   are global, the configuration revision is adopted explicitly, and any
   ready replica can serve any request.
+- **M7 (observability and evidence).** Prometheus metrics on every process,
+  a separate read-only collector for catalog and source slot diagnostics,
+  structured logs, Grafana dashboards, alert rules with runbooks, a seeded
+  workload with a logical verifier, benchmarks B01-B11 and chaos scenarios
+  F01-F30 with evidence records. Monitoring never authorizes anything.
 
 Healthy replication never depends on the controller, its database or the
 management network. Nothing moves on a missed heartbeat, and there is no
@@ -38,7 +43,12 @@ fencing (see [the roadmap](docs/milestone6.md#20-roadmap-and-review)).
 - [docs/guarantees.md](docs/guarantees.md): invariants with test evidence, crash windows, limitations
 - [docs/protocol.md](docs/protocol.md): the worker gRPC protocol
 - [docs/handover-safety.md](docs/handover-safety.md): ETL shutdown and recovery investigation, safety contract, M5 §19 answers
-- [docs/decisions.md](docs/decisions.md): design decisions (M6 and answers to M6 §19, M5, answers M4 §15, M3 §15, M2 §14, M1 §7)
+- [docs/benchmark-report.md](docs/benchmark-report.md): measured benchmark results (M7)
+- [docs/failure-matrix.md](docs/failure-matrix.md): F01-F30 results with evidence
+- [docs/runbooks/](docs/runbooks/README.md): alert runbooks
+- [observability/](observability/README.md): metric inventory, Prometheus, alerts, Grafana
+- [docs/demo-m7.md](docs/demo-m7.md): recorded demonstration
+- [docs/decisions.md](docs/decisions.md): design decisions (M7 and answers to M7 §19, M6 and answers to M6 §19, M5, answers M4 §15, M3 §15, M2 §14, M1 §7)
 - [docs/manual-testing-m6.md](docs/manual-testing-m6.md): step-by-step tests with three controller replicas
 - [docs/manual-testing-m5.md](docs/manual-testing-m5.md): step-by-step handover, recovery and drain tests
 - [docs/manual-testing-m3.md](docs/manual-testing-m3.md): step-by-step tests with two workers
@@ -59,7 +69,9 @@ crates/worker/        ro-worker: PipelineManager + supervisor, agent (managed mo
 crates/store/         ro-store: orchestration schema + migrations, Catalog trait, PgStore, MemStore
   migrations/               versioned SQL (sqlx::migrate!)
   tests/pg.rs               DB-01..DB-07, M3 C01 (orchestration-db; #[ignore])
-crates/controller/    ro-controller: API, fleet (pollers), per-worker reconcilers, assess(), `ro-controller` binary
+crates/telemetry/     ro-telemetry: metric catalog, recorder, /metrics server
+crates/harness/       ro-harness: workload, verifier, timing, stats, evidence, invariants, suite runner
+crates/controller/    ro-controller: API, fleet (pollers), per-worker reconcilers, collector, `ro-controller` binary
   tests/distributed.rs      M3 C02..C20 + M2 regressions (in-process workers, no infrastructure)
   tests/api_pg.rs           DB-08..DB-11 (orchestration-db + in-process workers; #[ignore])
   tests/e2e.rs              M3 E01..E12 (real controller and worker processes, real ETL; #[ignore])
@@ -67,10 +79,15 @@ crates/controller/    ro-controller: API, fleet (pollers), per-worker reconciler
   tests/e2e_m5.rs           M5 E01..E14 (real ETL handovers; #[ignore])
   tests/m6.rs               M6 U01..U05, U10..U12, C19, C23, E06, E08 (in-process replicas)
   tests/e2e_m6.rs           M6 E01..E14 and m01 measurement (three controller processes; #[ignore])
+  tests/seeded_m7.rs        M7 seeded adversarial runner and F30 (in-process)
+  tests/chaos_m7.rs         M7 F15, F21-F23, F25-F27 (real processes and ETL; #[ignore])
+  tests/bench_m7.rs         M7 B01-B11 (real processes and ETL; #[ignore])
+chaos/, benchmarks/   declarative suites (scenarios.toml) for `ro-harness run`
+observability/        Prometheus config, alert rules and tests, Grafana provisioning and dashboards
 config/               controller.toml (roster), worker-a.toml, worker-b.toml, demo.toml (M1), local.env.example
 infra/                init SQL for the Compose services, Toxiproxy config
 scripts/              setup / agent / controller / controllers (3 replicas + proxy) / cp (API client) / partition / counts / add-rows / worker / demo / reset
-docker-compose.yml    source, ETL-state and orchestration PostgreSQL, ClickHouse, Toxiproxy
+docker-compose.yml    source, ETL-state and orchestration PostgreSQL, ClickHouse, Toxiproxy; Prometheus and Grafana (profile `observability`)
 ```
 
 ## Versions (tested)
@@ -90,6 +107,33 @@ docker-compose.yml    source, ETL-state and orchestration PostgreSQL, ClickHouse
 The workspace repeats ETL's `[patch.crates-io]` entries for `sqlx-core` and
 `sqlx-postgres`: Cargo only applies patches from the root workspace, so every
 downstream workspace has to repeat them.
+
+## Quick start: observability, chaos and benchmarks (M7)
+
+```sh
+docker compose up -d --wait
+scripts/observability.sh roles             # read-only roles (idempotent)
+scripts/controllers.sh                     # 3 replicas + proxy; metrics :9451-9453
+scripts/agent.sh a                         # one terminal each for a, b, c; metrics :9461-9463
+scripts/observability.sh collector         # collector; metrics :9470
+scripts/observability.sh up                # Prometheus :9090, Grafana :3000 (admin / grafana-dev-password)
+scripts/observability.sh check             # promtool: rules and alert unit tests
+curl -s localhost:9470/metrics | grep ro_collector_up
+```
+
+Suites (each writes evidence records to `target/evidence/<run>/`):
+
+```sh
+scripts/chaos.sh                           # F01-F30
+scripts/chaos.sh --only F21,F27            # a subset
+scripts/bench.sh --only B01                # benchmarks; RO_REPS sets repetitions (default 3)
+cargo run -p ro-harness -- seeded --seeds 1-10 --actions 50
+cargo run -p ro-harness -- manifest        # environment manifest
+```
+
+- Benchmark and chaos tests change the shared Compose stack (pause containers, kill processes). Run one suite at a time.
+- Restoration steps always run. `scripts/unpause.sh <service>` is safe to run by hand.
+- Results: [docs/benchmark-report.md](docs/benchmark-report.md), [docs/failure-matrix.md](docs/failure-matrix.md).
 
 ## Quick start: three controller replicas (M6)
 
@@ -370,6 +414,9 @@ cargo test -p ro-controller --test e2e_m4 -- --ignored --test-threads=2     # M4
 cargo test -p ro-controller --test e2e_m5 -- --ignored --test-threads=2     # M5 E01..E14 (handover, real ETL)
 cargo test -p ro-controller --test e2e_m6 -- --ignored --test-threads=1     # M6 E01..E14 (three controller processes, RO_FAULT seams)
 cargo test -p ro-controller --test e2e_m6 -- --ignored --nocapture m01      # M6 failover measurement (prints results)
+cargo test -p ro-store --test diag_pg -- --ignored                          # M7 T14 read-only diagnostic role
+cargo test -p ro-controller --test chaos_m7 -- --ignored --test-threads=1   # M7 F15, F21-F23, F25-F27
+cargo test -p ro-controller --test bench_m7 -- --ignored --test-threads=1 --nocapture   # M7 B01-B11
 cargo run --release -p ro-scheduler --example bench                          # policy timings
 ```
 
@@ -388,12 +435,13 @@ the `RO_*_PASSWORD` variables.
 
 Results on the reference machine (observations, not performance claims):
 
-- `cargo test --workspace` passes 169 tests and ignores 78. The M6 replica suite (`m6.rs`, 10 tests) takes about 0.3 s.
+- `cargo test --workspace` passes 197 tests and ignores 97 (M7 adds telemetry, collector, harness and seeded tests).
+- M7: chaos_m7 passes 7 of 7 in about 190 s; diag_pg 1 of 1; the chaos suite runs F01-F30 with 30 PASS; the benchmark suite B01-B11 with 11 PASS (see the reports). The M6 replica suite (`m6.rs`, 10 tests) takes about 0.3 s.
 - The handover suite (27 tests) takes about 0.6 s. The agent suite (28 tests, with M5 retirement) takes about 2 s.
 - The placement suite (22 tests) takes about 0.3 s, and the scheduler policy suite (14 tests) is instant.
 - The distributed suite (23 tests) takes about 0.4 s.
-- The store suite passes 34 of 34 in about 4.5 s, and api_pg passes 6 of 6 in about 3 s.
-- The M6 end-to-end suite passes 9 of 9 in about 100 s: E01-E05, E07, E09, E11, E12 and E14 plus the `m01` measurement. E06 and E08 are in `m6.rs`; E10 and E13 are the unchanged M5 tests.
+- The store suite passes 34 of 34 in about 9 s, and api_pg passes 6 of 6 in about 5 s.
+- The M6 end-to-end suite passes 9 of 9 in about 110 s: E01-E05, E07, E09, E11, E12 and E14 plus the `m01` measurement. E06 and E08 are in `m6.rs`; E10 and E13 are the unchanged M5 tests.
 - The M5 end-to-end suite passes 7 of 7 tests, covering E01-E04, E07, E09, E10 and E12-E14, in about 50 s (real ETL, ClickHouse, killed and partitioned workers).
 - The M4 end-to-end suite passes 5 of 5 in about 26 s, with two source clusters and three workers.
 - The M3 end-to-end suite passes 8 of 8 tests, covering E01-E12, in about 36 s.

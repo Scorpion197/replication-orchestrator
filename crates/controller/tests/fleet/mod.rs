@@ -133,6 +133,7 @@ struct Faults {
     held: Mutex<Vec<IntentCommand>>,
     replay_inventory: Mutex<Option<Inventory>>,
     applies: AtomicUsize,
+    inventories: AtomicUsize,
     delivered: AtomicUsize,
     retires: AtomicUsize,
     hold_retires: AtomicBool,
@@ -220,6 +221,11 @@ impl Remote {
     }
 
     /// Retire calls attempted on this endpoint.
+    /// Inventory calls attempted, including failed ones.
+    pub fn inventories(&self) -> usize {
+        self.faults.inventories.load(Ordering::SeqCst)
+    }
+
     pub fn retires(&self) -> usize {
         self.faults.retires.load(Ordering::SeqCst)
     }
@@ -275,6 +281,7 @@ impl WorkerApi for Remote {
     }
 
     async fn inventory(&self) -> Result<Inventory, CallError> {
+        self.faults.inventories.fetch_add(1, Ordering::SeqCst);
         self.gate().await?;
         if let Some(old) = self.faults.replay_inventory.lock().unwrap().clone() {
             return Ok(old);

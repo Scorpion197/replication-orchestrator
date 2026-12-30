@@ -5,6 +5,8 @@
 [controller]
 # Loopback only: the API has no authentication.
 listen = "127.0.0.1:8080"
+# Internal Prometheus endpoint (M7); controllers.sh uses 9451-9453 per replica.
+metrics_listen = "127.0.0.1:9450"
 reconcile_interval_ms = 2000
 action_concurrency = 4
 backoff_initial_ms = 500
@@ -119,3 +121,23 @@ url = "http://localhost:8124"
 user = "orchestrator"
 password = { env = "RO_CLICKHOUSE_PASSWORD" }
 engine = "replacing_merge_tree"
+
+# Read-only diagnostic collector (M7): `ro-controller collect --config ...`.
+# One per orchestration store. It never writes and holds no authority.
+[collector]
+listen = "127.0.0.1:9470"
+interval_ms = 5000
+timeout_ms = 2000
+stale_after_ms = 15000
+store_user = "ro_collector"
+store_password = { env = "RO_COLLECTOR_PASSWORD" }
+
+[collector.sources.pg-east]
+profile = "source-local"
+user = "ro_diag"
+password = { env = "RO_DIAG_PASSWORD" }
+
+[collector.sources.pg-west]
+profile = "source-west"
+user = "ro_diag"
+password = { env = "RO_DIAG_PASSWORD" }

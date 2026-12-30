@@ -110,7 +110,7 @@ pub(crate) async fn deliver<S, W, T, F, Fut>(
     command: NewCommand,
     seen_sequence: u64,
     send: F,
-    outcome: impl Fn(&T) -> String,
+    outcome: impl Fn(&T) -> (String, &'static str),
 ) -> Option<Result<T, CallError>>
 where
     S: Catalog,
@@ -120,11 +120,19 @@ where
 {
     let store = &controller.store;
     let id = command.command_id.clone();
+    let kind = command.kind.as_str();
+    let attempted = |result: &'static str| {
+        ro_telemetry::inc(
+            ro_telemetry::DISPATCH_ATTEMPTS_TOTAL,
+            &[("command_kind", kind), ("result", result)],
+        );
+    };
     let prepared = match store.prepare_command(&command).await {
         Ok(record) => record,
         Err(err) => {
             warn!(command_id = %id, worker_id = %slot.id, error = %err,
                 "command could not be recorded; not sent");
+            attempted("not_recorded");
             return None;
         }
     };
@@ -142,12 +150,14 @@ where
     let claimed = match store.claim_command(&claim).await {
         Ok(ClaimOutcome::Claimed(record)) => record,
         Ok(ClaimOutcome::NotClaimable(record)) => {
+            attempted("not_claimable");
             debug!(command_id = %id, state = %record.state, attempt = record.attempt,
                 claimed_by = record.claimed_by.as_deref().unwrap_or("-"),
                 "not claimable now; waiting for a newer observation or an expired claim");
             return None;
         }
         Ok(ClaimOutcome::Superseded(record)) => {
+            attempted("superseded");
             info!(command_id = %id, state = %record.state,
                 reason = record.last_outcome.as_deref().unwrap_or("-"),
                 "command superseded; not sent");
@@ -155,9 +165,15 @@ where
         }
         Err(err) => {
             warn!(command_id = %id, error = %err, "claim not committed; not sent");
+            attempted("claim_failed");
             return None;
         }
     };
+    if claimed.attempt > 1 {
+        ro_telemetry::inc(ro_telemetry::CLAIM_RECLAIMS_TOTAL, &[("work_kind", kind)]);
+        info!(command_id = %id, attempt = claimed.attempt, worker_id = %slot.id,
+            "command claimed again; an earlier attempt may have been delivered");
+    }
     let faults = &controller.faults;
     if !faults.hit(point::AFTER_CLAIM).await || !faults.hit(point::BEFORE_SEND).await {
         return None;
@@ -165,14 +181,28 @@ where
     let payload = claimed.payload.clone().unwrap_or_default();
     debug!(command_id = %id, attempt = claimed.attempt, worker_id = %slot.id,
         controller = %controller.incarnation, "sending claimed command");
+    let sent = std::time::Instant::now();
     let result = send(payload).await;
+    ro_telemetry::observe(
+        ro_telemetry::DISPATCH_DURATION_SECONDS,
+        &[("command_kind", kind)],
+        sent.elapsed(),
+    );
     if !faults.hit(point::AFTER_SEND).await {
         return None;
     }
-    let (text, retry_after) = match &result {
-        Ok(value) => (outcome(value), Duration::ZERO),
-        Err(err) => (format!("unknown: {err}"), controller.settings.backoff(claimed.attempt)),
+    let (text, label, retry_after) = match &result {
+        Ok(value) => {
+            let (text, label) = outcome(value);
+            (text, label, Duration::ZERO)
+        }
+        Err(err) => (
+            format!("unknown: {err}"),
+            "outcome_unknown",
+            controller.settings.backoff(claimed.attempt),
+        ),
     };
+    attempted(label);
     let finished = AttemptResult {
         command_id: id.clone(),
         attempt: claimed.attempt,

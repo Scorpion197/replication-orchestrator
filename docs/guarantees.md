@@ -1,4 +1,4 @@
-# Guarantees and limitations (Milestones 1-6)
+# Guarantees and limitations (Milestones 1-7)
 
 This lists what the worker and the control plane guarantee, how each
 guarantee is tested, and what is explicitly not guaranteed. A claim belongs
@@ -8,6 +8,31 @@ Test ids: `UT-*` (M2) are in `crates/controller/tests/reconcile.rs`, `DB-01..06`
 in `crates/store/tests/pg.rs`, `DB-07..10` in
 `crates/controller/tests/api_pg.rs`, and `IT-*` (M2) in
 `crates/controller/tests/e2e.rs`. M1 ids refer to `crates/worker/tests`.
+
+## Observability and testing (M7)
+
+| Guarantee | Evidence |
+| --- | --- |
+| Metric labels never carry identifiers | T01, T02 (telemetry tests) |
+| Shared catalog gauges are exported once, by the collector | T03 |
+| A failed or stale collection exports no values, never zero | T04, T05, F26 |
+| WAL distances come from the source itself; a changed lineage is refused | T06, T07 |
+| Only slots of pipelines observed running are expected | T08, T09 |
+| The collector cannot write: read-only role and transactions | T14 |
+| Telemetry loss changes no state and stops no replication | F25, T28 |
+| Proxy loss leaves direct replica access and replication intact | F27 |
+| Workload and verifier are deterministic; duplicates and conflicts are classified | T16-T18 |
+| Censored, dropped and timed-out samples are reported, not hidden | T19-T22 |
+| Restoration steps always run; failed restoration downgrades the result | T25 |
+| Fault storms stay bounded and do not starve healthy pipelines | F30 |
+| Seeded adversarial runs keep I01, I02, I04-I07 | seeded_adversarial_run (seeds 1-10) |
+
+Not guaranteed:
+
+- Benchmark numbers hold only for the reference machine and stack in `docs/benchmark-report.md`.
+- On real ETL there is no exact effect witness. Overlap safety there rests on the M5 protocol and the single active slot consumer.
+- Source disk headroom is not measured locally. `SourceDiskCritical` needs an external exporter.
+- No OpenTelemetry export.
 
 ## Highly available control plane (M6)
 

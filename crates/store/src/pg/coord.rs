@@ -333,7 +333,7 @@ impl PgStore {
             tx.commit().await?;
             Ok(Ok(ClaimOutcome::Claimed(claimed)))
         };
-        self.retrying(work).await?
+        self.retrying("claim", work).await?
     }
 
     pub(super) async fn finish_attempt_impl(&self, r: &AttemptResult) -> Result<bool, StoreError> {
@@ -586,7 +586,7 @@ impl PgStore {
             .await?;
             tx.commit().await
         };
-        self.retrying(work).await
+        self.retrying("register_controller", work).await
     }
 
     pub(super) async fn heartbeat_impl(
@@ -683,6 +683,6 @@ impl PgStore {
             tx.commit().await?;
             Ok(outcome)
         };
-        self.retrying(work).await
+        self.retrying("adopt_config", work).await
     }
 }

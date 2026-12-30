@@ -1094,7 +1094,7 @@ impl<S: Catalog, W: WorkerApi> Controller<S, W> {
                 slot.call(timeout, slot.api.retire(command)).await
             }
         };
-        let outcome = |r: &RetireResult| r.outcome.to_string();
+        let outcome = |r: &RetireResult| (r.outcome.to_string(), r.outcome.label());
         let Some(result) =
             outbox::deliver(self, &slot, new, inventory.sequence, send, outcome).await
         else {

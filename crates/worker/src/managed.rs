@@ -21,6 +21,9 @@ pub struct AgentConfig {
     /// Stable logical name; must match the controller's roster entry.
     pub id: String,
     pub listen: SocketAddr,
+    /// Internal Prometheus endpoint (`GET /metrics`); off when absent.
+    #[serde(default)]
+    pub metrics_listen: Option<SocketAddr>,
     #[serde(default = "default_max_pipelines")]
     pub max_pipelines: usize,
     /// Retirement tombstones kept for this process's whole life. When full,

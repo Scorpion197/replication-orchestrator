@@ -75,8 +75,30 @@ pub async fn pass<S: Catalog, W: WorkerApi>(
     cancel: &CancellationToken,
 ) -> Result<(), StoreError> {
     if controller.config_blocked() {
+        ro_telemetry::inc(ro_telemetry::RECONCILE_ATTEMPTS_TOTAL, &[("result", "skipped_config")]);
         return Ok(());
     }
+    let started = std::time::Instant::now();
+    let result = pass_inner(controller, slot, cancel).await;
+    let outcome = match &result {
+        Ok(()) => "ok",
+        Err(StoreError::Unavailable(_)) => "store_unavailable",
+        Err(_) => "error",
+    };
+    ro_telemetry::inc(ro_telemetry::RECONCILE_ATTEMPTS_TOTAL, &[("result", outcome)]);
+    ro_telemetry::observe(
+        ro_telemetry::RECONCILE_DURATION_SECONDS,
+        &[("result", outcome)],
+        started.elapsed(),
+    );
+    result
+}
+
+async fn pass_inner<S: Catalog, W: WorkerApi>(
+    controller: &Controller<S, W>,
+    slot: &WorkerSlot<W>,
+    cancel: &CancellationToken,
+) -> Result<(), StoreError> {
     let records = controller.store.list().await?;
     let state = slot.state();
     let account = scheduling::worker_account(
@@ -302,7 +324,7 @@ async fn dispatch<S: Catalog, W: WorkerApi>(
         let command = wire::decode_command(&bytes).map_err(CallError::Rejected)?;
         slot.call(timeout, slot.api.apply(command)).await
     };
-    let outcome = |r: &ApplyResult| r.outcome.to_string();
+    let outcome = |r: &ApplyResult| (r.outcome.to_string(), r.outcome.label());
     let Some(result) =
         outbox::deliver(controller, slot, new, inventory.sequence, send, outcome).await
     else {

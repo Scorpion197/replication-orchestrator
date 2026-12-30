@@ -226,6 +226,25 @@ impl<R: ReplicationRuntime> PipelineManager<R> {
         id: &PipelineId,
         generation: Option<u64>,
     ) -> Result<StartAccepted, ManagerError> {
+        let result = self.start_run_inner(id, generation);
+        let label = match &result {
+            Ok(_) => "started",
+            Err(ManagerError::NotFound(_)) => "not_found",
+            Err(ManagerError::AlreadyActive { .. }) => "already_active",
+            Err(ManagerError::CapacityExhausted { .. }) => "capacity",
+            Err(ManagerError::ShuttingDown) => "shutting_down",
+            Err(ManagerError::CleanupUnconfirmed { .. }) => "cleanup_unconfirmed",
+            Err(_) => "rejected",
+        };
+        ro_telemetry::inc(ro_telemetry::WORKER_RUN_STARTS_TOTAL, &[("result", label)]);
+        result
+    }
+
+    fn start_run_inner(
+        &self,
+        id: &PipelineId,
+        generation: Option<u64>,
+    ) -> Result<StartAccepted, ManagerError> {
         let inner = &self.inner;
         let mut st = inner.lock();
         let limit = inner.settings.max_active_executions;
@@ -476,6 +495,24 @@ impl<R> Inner<R> {
         }
         let stop_requested = entry.run.as_ref().is_some_and(|r| r.stop_requested);
 
+        let category = match &termination {
+            Termination::Returned(Err(err)) => Some(match err.kind {
+                ro_replication::ErrorKind::Config => "config",
+                ro_replication::ErrorKind::Secret => "secret",
+                ro_replication::ErrorKind::Source => "source",
+                ro_replication::ErrorKind::Destination => "destination",
+                ro_replication::ErrorKind::Engine => "engine",
+            }),
+            Termination::Panicked(_) => Some("panic"),
+            Termination::Aborted { .. } => Some("cancel"),
+            Termination::Returned(Ok(())) => None,
+        };
+        if let Some(category) = category {
+            ro_telemetry::inc(
+                ro_telemetry::WORKER_REPLICATION_ERRORS_TOTAL,
+                &[("category", category)],
+            );
+        }
         let (next, failure, cleanup, joined) = match termination {
             Termination::Returned(Ok(())) if stop_requested => {
                 (LifecycleState::Stopped, None, CleanupState::Confirmed, true)
@@ -539,6 +576,16 @@ impl<R> Inner<R> {
         if let Some(run) = entry.run.as_mut() {
             run.ended_at = Some(now);
         }
+        let class = match &failure {
+            None => "stopped",
+            Some((FailureKind::StartupFailed, _)) => "startup_failed",
+            Some((FailureKind::ExecutionError, _)) => "execution_error",
+            Some((FailureKind::UnexpectedCompletion, _)) => "unexpected_completion",
+            Some((FailureKind::Panicked, _)) => "panicked",
+            Some((FailureKind::ShutdownError, _)) => "shutdown_error",
+            Some((FailureKind::ForcedCancellation, _)) => "forced_cancellation",
+        };
+        ro_telemetry::inc(ro_telemetry::WORKER_RUN_EXITS_TOTAL, &[("class", class)]);
         match &failure {
             None => info!("execution stopped cleanly"),
             Some((kind, message)) => {
